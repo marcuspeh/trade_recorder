@@ -1,0 +1,23 @@
+# Environment and secrets
+.env
+.env.local
+.env.*.local
+backend/.env
+frontend/.env.development.local
+
+# Go build artifacts
+backend/bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Node / frontend
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Logs and caches
+*.log
+.DS_Store
+.claude
