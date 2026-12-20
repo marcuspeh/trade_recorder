@@ -236,7 +236,7 @@ func TestDSN(t *testing.T) {
 				MySQLPassword: "trade_tracker_password",
 				MySQLDatabase: "trade_tracker",
 			},
-			want: "trade_tracker:trade_tracker_password@tcp(mysql:3306)/trade_tracker?parseTime=true&loc=UTC&charset=utf8mb4",
+			want: "trade_tracker:trade_tracker_password@tcp(mysql:3306)/trade_tracker?parseTime=true&loc=UTC&charset=utf8mb4&time_zone=%27%2B00%3A00%27",
 		},
 		{
 			name: "custom port and special characters in password",
@@ -247,7 +247,7 @@ func TestDSN(t *testing.T) {
 				MySQLPassword: "p@ss:w/ord",
 				MySQLDatabase: "trade_tracker_test",
 			},
-			want: "app:p@ss:w/ord@tcp(127.0.0.1:3307)/trade_tracker_test?parseTime=true&loc=UTC&charset=utf8mb4",
+			want: "app:p@ss:w/ord@tcp(127.0.0.1:3307)/trade_tracker_test?parseTime=true&loc=UTC&charset=utf8mb4&time_zone=%27%2B00%3A00%27",
 		},
 	}
 	for _, tt := range tests {
@@ -271,7 +271,7 @@ func TestDSNFromLoadedSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFrom returned error: %v", err)
 	}
-	want := "u:secret@tcp(db.internal:3308)/tt?parseTime=true&loc=UTC&charset=utf8mb4"
+	want := "u:secret@tcp(db.internal:3308)/tt?parseTime=true&loc=UTC&charset=utf8mb4&time_zone=%27%2B00%3A00%27"
 	if got := s.DSN(); got != want {
 		t.Errorf("DSN() = %q, want %q", got, want)
 	}

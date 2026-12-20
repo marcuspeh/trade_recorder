@@ -162,8 +162,12 @@ func LoadFrom(getenv func(string) string) (Settings, error) {
 //
 // The driver parses the password as everything between the first ':' and the
 // last '@' before the '/', so '@', ':' and '/' in credentials are safe.
+//
+// time_zone is pinned to '+00:00' (URL-encoded) so server-side defaults such
+// as DEFAULT CURRENT_TIMESTAMP(3) write UTC. The numeric offset is used
+// instead of the named 'UTC' zone so no MySQL time zone tables are required.
 func (s Settings) DSN() string {
-	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=UTC&charset=utf8mb4",
+	return fmt.Sprintf("%s:%s@tcp(%s:%d)/%s?parseTime=true&loc=UTC&charset=utf8mb4&time_zone=%%27%%2B00%%3A00%%27",
 		s.MySQLUser, s.MySQLPassword, s.MySQLHost, s.MySQLPort, s.MySQLDatabase)
 }
 
