@@ -688,6 +688,87 @@ func TestIdempotencyBodyReadError(t *testing.T) {
 	}
 }
 
+func TestIdempotencyRejectsOversizeBody(t *testing.T) {
+	store := newFakeStore()
+	called := false
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true })
+
+	oversize := strings.Repeat("a", int(DefaultMaxBodyBytes)+1)
+	rec := doRequest(newIdemMW(t, store), handler, http.MethodPost, "/api/v1/x", "key-big", oversize)
+	if called {
+		t.Fatal("handler called after oversize body")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Errorf("Content-Type = %q, want application/json", ct)
+	}
+	env := decodeErrorEnvelope(t, rec.Body.Bytes())
+	if env.Error != "request_too_large" {
+		t.Errorf("error = %q, want request_too_large", env.Error)
+	}
+	if env.Message == "" {
+		t.Error("message is empty")
+	}
+	if got, ok := env.Details["max_bytes"].(float64); !ok || int64(got) != DefaultMaxBodyBytes {
+		t.Errorf("details.max_bytes = %#v, want %d", env.Details["max_bytes"], DefaultMaxBodyBytes)
+	}
+	if store.getCalls != 0 || store.reserveCalls != 0 {
+		t.Errorf("store touched: gets=%d reserve=%d", store.getCalls, store.reserveCalls)
+	}
+	if store.count() != 0 {
+		t.Errorf("reservation left behind: %d record(s)", store.count())
+	}
+
+	// A body exactly at the limit is accepted.
+	atLimit := strings.Repeat("a", int(DefaultMaxBodyBytes))
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	rec = doRequest(newIdemMW(t, store), okHandler, http.MethodPost, "/api/v1/x", "key-at-limit", atLimit)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("at-limit status = %d, want 200; body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestIdempotencyWithMaxBodyBytesOverride(t *testing.T) {
+	store := newFakeStore()
+	called := false
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	mw := NewIdempotencyMiddleware(store,
+		WithIdempotencyLogger(discardLogger()),
+		WithMaxBodyBytes(10))
+
+	// 11 bytes exceeds the custom limit.
+	rec := doRequest(mw, handler, http.MethodPost, "/api/v1/x", "key-small-big", `{"a":12345}`)
+	if called {
+		t.Fatal("handler called over custom limit")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, want 413", rec.Code)
+	}
+	if env := decodeErrorEnvelope(t, rec.Body.Bytes()); env.Error != "request_too_large" {
+		t.Errorf("error = %q, want request_too_large", env.Error)
+	}
+
+	// 10 bytes is at the custom limit.
+	rec = doRequest(mw, handler, http.MethodPost, "/api/v1/x", "key-small-ok", `{"a":1234}`)
+	if !called {
+		t.Fatal("handler not called at custom limit")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+}
+
 func TestIdempotencyHashExcludesQueryAndNormalizesKey(t *testing.T) {
 	store := newFakeStore()
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1519,10 +1600,14 @@ func TestIdempotencyOptionsIgnoreNonPositive(t *testing.T) {
 	cfg := idempotencyConfig{
 		reservationTTL: defaultReservationTTL,
 		cleanupTimeout: defaultCleanupTimeout,
+		maxBodyBytes:   DefaultMaxBodyBytes,
 	}
 	for _, d := range []time.Duration{0, -time.Second} {
 		WithReservationTTL(d)(&cfg)
 		WithCleanupTimeout(d)(&cfg)
+	}
+	for _, n := range []int64{0, -1} {
+		WithMaxBodyBytes(n)(&cfg)
 	}
 	if cfg.reservationTTL != defaultReservationTTL {
 		t.Errorf("reservationTTL = %v, want default %v", cfg.reservationTTL, defaultReservationTTL)
@@ -1530,11 +1615,17 @@ func TestIdempotencyOptionsIgnoreNonPositive(t *testing.T) {
 	if cfg.cleanupTimeout != defaultCleanupTimeout {
 		t.Errorf("cleanupTimeout = %v, want default %v", cfg.cleanupTimeout, defaultCleanupTimeout)
 	}
+	if cfg.maxBodyBytes != DefaultMaxBodyBytes {
+		t.Errorf("maxBodyBytes = %v, want default %v", cfg.maxBodyBytes, DefaultMaxBodyBytes)
+	}
 	if defaultReservationTTL != 60*time.Second {
 		t.Errorf("defaultReservationTTL = %v, want 60s", defaultReservationTTL)
 	}
 	if defaultCleanupTimeout != 5*time.Second {
 		t.Errorf("defaultCleanupTimeout = %v, want 5s", defaultCleanupTimeout)
+	}
+	if DefaultMaxBodyBytes != 2<<20 {
+		t.Errorf("DefaultMaxBodyBytes = %d, want 2 MiB", DefaultMaxBodyBytes)
 	}
 }
 

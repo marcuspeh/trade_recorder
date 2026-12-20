@@ -24,6 +24,11 @@ import (
 // IdempotencyKeyHeader is the client-supplied replay key header.
 const IdempotencyKeyHeader = "Idempotency-Key"
 
+// DefaultMaxBodyBytes is the default maximum request body size accepted on
+// idempotent POST/PUT requests (2 MiB). It matches the API handlers' body
+// limit so the middleware never buffers more than a handler would accept.
+const DefaultMaxBodyBytes int64 = 2 << 20
+
 // maxIdempotencyKeyLen matches idempotency_keys.key VARCHAR(255).
 const maxIdempotencyKeyLen = 255
 
@@ -144,6 +149,7 @@ type idempotencyConfig struct {
 	logger         *slog.Logger
 	reservationTTL time.Duration
 	cleanupTimeout time.Duration
+	maxBodyBytes   int64
 }
 
 // WithIdempotencyLogger overrides the logger used for replay/conflict events
@@ -181,6 +187,17 @@ func WithCleanupTimeout(d time.Duration) IdempotencyOption {
 	}
 }
 
+// WithMaxBodyBytes overrides the maximum request body size accepted on
+// idempotent POST/PUT requests. Defaults to DefaultMaxBodyBytes (2 MiB),
+// matching the API handlers' limit. Non-positive values are ignored.
+func WithMaxBodyBytes(n int64) IdempotencyOption {
+	return func(c *idempotencyConfig) {
+		if n > 0 {
+			c.maxBodyBytes = n
+		}
+	}
+}
+
 // cleanupContext returns the request context without cancellation (the
 // handler already finished or panicked) bounded by cleanupTimeout.
 func (c *idempotencyConfig) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -198,6 +215,11 @@ func (c *idempotencyConfig) cleanupContext(ctx context.Context) (context.Context
 //     Idempotency-Key header (trimmed), pass through untouched.
 //   - The key is limited to 255 characters (idempotency_keys.key VARCHAR(255));
 //     longer keys get a 400 invalid_idempotency_key error envelope.
+//   - POST/PUT bodies carrying an Idempotency-Key are read with a size cap
+//     (DefaultMaxBodyBytes, 2 MiB, override WithMaxBodyBytes) before hashing.
+//     At most limit+1 bytes are read; a larger body returns 413
+//     request_too_large as a JSON error envelope without running the handler
+//     or touching the idempotency store (no reservation is left behind).
 //   - The request hash is SHA-256 hex of method + "\n" + URL path + "\n" +
 //     request body (query string and all headers, including X-Actor, are
 //     excluded).
@@ -251,6 +273,7 @@ func NewIdempotencyMiddleware(store IdempotencyStore, opts ...IdempotencyOption)
 		logger:         slog.Default(),
 		reservationTTL: defaultReservationTTL,
 		cleanupTimeout: defaultCleanupTimeout,
+		maxBodyBytes:   DefaultMaxBodyBytes,
 	}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -274,8 +297,18 @@ func NewIdempotencyMiddleware(store IdempotencyStore, opts ...IdempotencyOption)
 				return
 			}
 
-			body, err := readRequestBody(r)
+			body, err := readRequestBody(r, cfg.maxBodyBytes)
 			if err != nil {
+				if errors.Is(err, errBodyTooLarge) {
+					cfg.logger.WarnContext(r.Context(), "request body too large",
+						"request_id", RequestIDFromContext(r.Context()),
+						"method", r.Method, "path", r.URL.Path, "key", key,
+						"max_bytes", cfg.maxBodyBytes)
+					writeError(w, http.StatusRequestEntityTooLarge, "request_too_large",
+						fmt.Sprintf("request body must be at most %d bytes", cfg.maxBodyBytes),
+						map[string]any{"max_bytes": cfg.maxBodyBytes})
+					return
+				}
 				writeError(w, http.StatusBadRequest, "invalid_request",
 					"failed to read request body", nil)
 				return
@@ -505,11 +538,26 @@ func requestHash(method, path string, body []byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func readRequestBody(r *http.Request) ([]byte, error) {
+// errBodyTooLarge reports that a request body exceeded the configured cap.
+var errBodyTooLarge = errors.New("middleware: request body too large")
+
+// readRequestBody reads at most maxBytes+1 bytes so an oversized body is
+// detected without buffering it unboundedly.
+func readRequestBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	if r.Body == nil {
 		return nil, nil
 	}
-	return io.ReadAll(r.Body)
+	if maxBytes <= 0 {
+		return nil, errBodyTooLarge
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > maxBytes {
+		return nil, errBodyTooLarge
+	}
+	return body, nil
 }
 
 // responseBuffer captures a handler's headers, status and body so the

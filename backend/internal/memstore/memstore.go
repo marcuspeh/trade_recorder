@@ -1,4 +1,15 @@
-package services
+// Package memstore is a test-support, in-memory implementation of the ledger
+// Store/Tx interfaces from internal/store.
+//
+// It is under internal/ and is imported only by tests (services tests and API
+// integration tests), so it is never linked into the production binary. It
+// depends only on app/core and the interface-only internal/store package.
+//
+// Transaction semantics mirror the SQL store: a global mutex serializes
+// transactions and reads, mutations run against the live maps, and a deep
+// snapshot is restored on any error or panic (rollback). An optional AfterOp
+// hook can inject failures after a named operation inside a transaction.
+package memstore
 
 import (
 	"context"
@@ -12,13 +23,11 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/marcuspeh/trade_recorder/backend/app/core"
+	"github.com/marcuspeh/trade_recorder/backend/internal/store"
 )
 
-// fakeStore is an in-memory Store with transaction semantics: a global mutex
-// serializes transactions and reads, mutations run against the live maps, and
-// a deep snapshot is restored on any error or panic (rollback). A test hook
-// (afterOp) can inject failures after a named operation inside a transaction.
-type fakeStore struct {
+// Store is an in-memory ledger store with transaction semantics.
+type Store struct {
 	mu        sync.Mutex
 	now       func() time.Time
 	trackers  map[string]core.Tracker
@@ -28,14 +37,18 @@ type fakeStore struct {
 	cashFlows map[string]core.CashFlow
 	audits    []core.AuditLog
 
-	afterOp func(op string) error
+	// AfterOp, when non-nil, is called after the named operation inside a
+	// transaction; returning a non-nil error rolls the transaction back.
+	AfterOp func(op string) error
 }
 
-func newFakeStore(now func() time.Time) *fakeStore {
+// New returns an empty in-memory store. now supplies timestamps for rows that
+// do not carry one; nil defaults to time.Now.
+func New(now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &fakeStore{
+	return &Store{
 		now:       now,
 		trackers:  make(map[string]core.Tracker),
 		entries:   make(map[string]core.Entry),
@@ -45,7 +58,7 @@ func newFakeStore(now func() time.Time) *fakeStore {
 	}
 }
 
-type fakeState struct {
+type storeState struct {
 	trackers  map[string]core.Tracker
 	entries   map[string]core.Entry
 	histories map[string][]core.EntrySLTPHistory
@@ -64,8 +77,8 @@ func cloneAudit(a core.AuditLog) core.AuditLog {
 	return a
 }
 
-func (f *fakeStore) snapshot() fakeState {
-	s := fakeState{
+func (f *Store) snapshot() storeState {
+	s := storeState{
 		trackers:  make(map[string]core.Tracker, len(f.trackers)),
 		entries:   make(map[string]core.Entry, len(f.entries)),
 		histories: make(map[string][]core.EntrySLTPHistory, len(f.histories)),
@@ -98,7 +111,7 @@ func (f *fakeStore) snapshot() fakeState {
 	return s
 }
 
-func (f *fakeStore) restore(s fakeState) {
+func (f *Store) restore(s storeState) {
 	f.trackers = s.trackers
 	f.entries = s.entries
 	f.histories = s.histories
@@ -107,14 +120,14 @@ func (f *fakeStore) restore(s fakeState) {
 	f.audits = s.audits
 }
 
-func (f *fakeStore) runHook(op string) error {
-	if f.afterOp == nil {
+func (f *Store) runHook(op string) error {
+	if f.AfterOp == nil {
 		return nil
 	}
-	return f.afterOp(op)
+	return f.AfterOp(op)
 }
 
-func (f *fakeStore) WithTx(ctx context.Context, fn func(tx Tx) error) (err error) {
+func (f *Store) WithTx(ctx context.Context, fn func(tx store.Tx) error) (err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	snap := f.snapshot()
@@ -127,15 +140,15 @@ func (f *fakeStore) WithTx(ctx context.Context, fn func(tx Tx) error) (err error
 			f.restore(snap)
 		}
 	}()
-	return fn(&fakeTx{f: f})
+	return fn(&storeTx{f: f})
 }
 
-func (f *fakeStore) WithTrackerTx(ctx context.Context, trackerID string, fn func(tx Tx, tracker *core.Tracker) error) (err error) {
+func (f *Store) WithTrackerTx(ctx context.Context, trackerID string, fn func(tx store.Tx, tracker *core.Tracker) error) (err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tr, ok := f.trackers[trackerID]
 	if !ok {
-		return ErrNotFound
+		return store.ErrNotFound
 	}
 	snap := f.snapshot()
 	defer func() {
@@ -148,23 +161,23 @@ func (f *fakeStore) WithTrackerTx(ctx context.Context, trackerID string, fn func
 		}
 	}()
 	cp := cloneTracker(tr)
-	return fn(&fakeTx{f: f}, &cp)
+	return fn(&storeTx{f: f}, &cp)
 }
 
 // --- read methods (lock the store and return clones) ---
 
-func (f *fakeStore) GetTrackerByID(ctx context.Context, id string) (*core.Tracker, error) {
+func (f *Store) GetTrackerByID(ctx context.Context, id string) (*core.Tracker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tr, ok := f.trackers[id]
 	if !ok {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneTracker(tr)
 	return &cp, nil
 }
 
-func (f *fakeStore) GetTrackerByKey(ctx context.Context, key string) (*core.Tracker, error) {
+func (f *Store) GetTrackerByKey(ctx context.Context, key string) (*core.Tracker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, tr := range f.trackers {
@@ -173,10 +186,10 @@ func (f *fakeStore) GetTrackerByKey(ctx context.Context, key string) (*core.Trac
 			return &cp, nil
 		}
 	}
-	return nil, ErrNotFound
+	return nil, store.ErrNotFound
 }
 
-func (f *fakeStore) ListTrackers(ctx context.Context, filter TrackerFilter) ([]core.Tracker, error) {
+func (f *Store) ListTrackers(ctx context.Context, filter store.TrackerFilter) ([]core.Tracker, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]core.Tracker, 0)
@@ -198,24 +211,24 @@ func (f *fakeStore) ListTrackers(ctx context.Context, filter TrackerFilter) ([]c
 	return out, nil
 }
 
-func (f *fakeStore) GetEntryActiveByID(ctx context.Context, id string) (*core.Entry, error) {
+func (f *Store) GetEntryActiveByID(ctx context.Context, id string) (*core.Entry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	e, ok := f.entries[id]
 	if !ok || e.DeletedAt != nil {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneEntry(e)
 	return &cp, nil
 }
 
-func (f *fakeStore) ListEntriesByTracker(ctx context.Context, trackerID string, filter EntryFilter) ([]core.Entry, error) {
+func (f *Store) ListEntriesByTracker(ctx context.Context, trackerID string, filter store.EntryFilter) ([]core.Entry, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return filterEntries(f.entries, trackerID, filter), nil
 }
 
-func filterEntries(entries map[string]core.Entry, trackerID string, filter EntryFilter) []core.Entry {
+func filterEntries(entries map[string]core.Entry, trackerID string, filter store.EntryFilter) []core.Entry {
 	out := make([]core.Entry, 0)
 	symbol := strings.ToUpper(strings.TrimSpace(filter.Symbol))
 	for _, e := range entries {
@@ -262,7 +275,7 @@ func sortEntriesFIFO(entries []core.Entry) {
 	})
 }
 
-func (f *fakeStore) ListHistoryByEntry(ctx context.Context, entryID string) ([]core.EntrySLTPHistory, error) {
+func (f *Store) ListHistoryByEntry(ctx context.Context, entryID string) ([]core.EntrySLTPHistory, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return cloneHistories(f.histories[entryID]), nil
@@ -282,7 +295,7 @@ func cloneHistories(rows []core.EntrySLTPHistory) []core.EntrySLTPHistory {
 	return out
 }
 
-func (f *fakeStore) ListActiveExitsByEntry(ctx context.Context, entryID string) ([]core.Exit, error) {
+func (f *Store) ListActiveExitsByEntry(ctx context.Context, entryID string) ([]core.Exit, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return listExitsFor(f.exits, entryID, false), nil
@@ -316,29 +329,29 @@ func sortExitsCanonical(exits []core.Exit) {
 	})
 }
 
-func (f *fakeStore) GetExitActiveByID(ctx context.Context, id string) (*core.Exit, error) {
+func (f *Store) GetExitActiveByID(ctx context.Context, id string) (*core.Exit, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	ex, ok := f.exits[id]
 	if !ok || ex.DeletedAt != nil {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneExit(ex)
 	return &cp, nil
 }
 
-func (f *fakeStore) GetCashFlowActiveByID(ctx context.Context, id string) (*core.CashFlow, error) {
+func (f *Store) GetCashFlowActiveByID(ctx context.Context, id string) (*core.CashFlow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	cf, ok := f.cashFlows[id]
 	if !ok || cf.DeletedAt != nil {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneCashFlow(cf)
 	return &cp, nil
 }
 
-func (f *fakeStore) ListCashFlowsByTracker(ctx context.Context, trackerID string, from, to *time.Time) ([]core.CashFlow, error) {
+func (f *Store) ListCashFlowsByTracker(ctx context.Context, trackerID string, from, to *time.Time) ([]core.CashFlow, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]core.CashFlow, 0)
@@ -367,7 +380,7 @@ func (f *fakeStore) ListCashFlowsByTracker(ctx context.Context, trackerID string
 	return out, nil
 }
 
-func (f *fakeStore) ListAudit(ctx context.Context, filter AuditFilter) ([]core.AuditLog, error) {
+func (f *Store) ListAudit(ctx context.Context, filter store.AuditFilter) ([]core.AuditLog, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]core.AuditLog, 0)
@@ -392,9 +405,11 @@ func (f *fakeStore) ListAudit(ctx context.Context, filter AuditFilter) ([]core.A
 	return out, nil
 }
 
-// --- test helpers to inspect/reset fake state ---
+// --- test helpers to inspect/reset store state ---
 
-func (f *fakeStore) countAudits(entityType string) int {
+// CountAudits returns the number of audit rows, optionally filtered by entity
+// type (empty matches all).
+func (f *Store) CountAudits(entityType string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := 0
@@ -406,7 +421,8 @@ func (f *fakeStore) countAudits(entityType string) int {
 	return n
 }
 
-func (f *fakeStore) allAudits() []core.AuditLog {
+// AllAudits returns a copy of all audit rows.
+func (f *Store) AllAudits() []core.AuditLog {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]core.AuditLog, len(f.audits))
@@ -416,10 +432,13 @@ func (f *fakeStore) allAudits() []core.AuditLog {
 	return out
 }
 
-func (f *fakeStore) resetSetup(audits bool, trackerIDs ...string) {
+// ResetSetup clears audit rows when clearAudits is true and clears the
+// valuation dirty marker on the listed trackers, mirroring the setup reset
+// helper the service tests used when the store lived in the test file.
+func (f *Store) ResetSetup(clearAudits bool, trackerIDs ...string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if audits {
+	if clearAudits {
 		f.audits = nil
 	}
 	for _, id := range trackerIDs {
@@ -430,7 +449,8 @@ func (f *fakeStore) resetSetup(audits bool, trackerIDs ...string) {
 	}
 }
 
-func (f *fakeStore) dirtyFrom(trackerID string) *core.Date {
+// DirtyFrom returns a copy of a tracker's valuation dirty marker, or nil.
+func (f *Store) DirtyFrom(trackerID string) *core.Date {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	tr, ok := f.trackers[trackerID]
@@ -441,19 +461,22 @@ func (f *fakeStore) dirtyFrom(trackerID string) *core.Date {
 	return &d
 }
 
-func (f *fakeStore) historyCount(entryID string) int {
+// HistoryCount returns the number of SL/TP history rows for an entry.
+func (f *Store) HistoryCount(entryID string) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.histories[entryID])
 }
 
-func (f *fakeStore) historyRows(entryID string) []core.EntrySLTPHistory {
+// HistoryRows returns copies of an entry's SL/TP history rows.
+func (f *Store) HistoryRows(entryID string) []core.EntrySLTPHistory {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return cloneHistories(f.histories[entryID])
 }
 
-func (f *fakeStore) activeExitCount() int {
+// ActiveExitCount returns the number of non-deleted exit rows.
+func (f *Store) ActiveExitCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	n := 0
@@ -465,7 +488,8 @@ func (f *fakeStore) activeExitCount() int {
 	return n
 }
 
-func (f *fakeStore) allExits() []core.Exit {
+// AllExits returns copies of all exit rows in canonical order.
+func (f *Store) AllExits() []core.Exit {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	out := make([]core.Exit, 0, len(f.exits))
@@ -476,48 +500,59 @@ func (f *fakeStore) allExits() []core.Exit {
 	return out
 }
 
-func (f *fakeStore) exitByID(id string) core.Exit {
+// ExitByID returns a copy of an exit row (including soft-deleted rows).
+func (f *Store) ExitByID(id string) core.Exit {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return cloneExit(f.exits[id])
 }
 
-func (f *fakeStore) entryByID(id string) core.Entry {
+// EntryByID returns a copy of an entry row (including soft-deleted rows).
+func (f *Store) EntryByID(id string) core.Entry {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return cloneEntry(f.entries[id])
 }
 
-func (f *fakeStore) trackerByID(id string) core.Tracker {
+// TrackerByID returns a copy of a tracker row.
+func (f *Store) TrackerByID(id string) core.Tracker {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return cloneTracker(f.trackers[id])
 }
 
-// --- fakeTx: runs inside WithTx/WithTrackerTx while f.mu is held ---
-
-type fakeTx struct {
-	f *fakeStore
+// CashFlowByID returns a copy of a cash flow row (including soft-deleted
+// rows).
+func (f *Store) CashFlowByID(id string) core.CashFlow {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cloneCashFlow(f.cashFlows[id])
 }
 
-func (t *fakeTx) nowOr(tm time.Time) time.Time {
+// --- storeTx: runs inside WithTx/WithTrackerTx while f.mu is held ---
+
+type storeTx struct {
+	f *Store
+}
+
+func (t *storeTx) nowOr(tm time.Time) time.Time {
 	if !tm.IsZero() {
 		return tm
 	}
 	return t.f.now()
 }
 
-func (t *fakeTx) GetTrackerByKey(ctx context.Context, key string) (*core.Tracker, error) {
+func (t *storeTx) GetTrackerByKey(ctx context.Context, key string) (*core.Tracker, error) {
 	for _, tr := range t.f.trackers {
 		if tr.Key == key {
 			cp := cloneTracker(tr)
 			return &cp, nil
 		}
 	}
-	return nil, ErrNotFound
+	return nil, store.ErrNotFound
 }
 
-func (t *fakeTx) UpsertTracker(ctx context.Context, tr core.Tracker) (*core.Tracker, error) {
+func (t *storeTx) UpsertTracker(ctx context.Context, tr core.Tracker) (*core.Tracker, error) {
 	var existingID string
 	for id, cur := range t.f.trackers {
 		if cur.Key == tr.Key {
@@ -550,7 +585,7 @@ func (t *fakeTx) UpsertTracker(ctx context.Context, tr core.Tracker) (*core.Trac
 		return &cp, nil
 	}
 	if _, exists := t.f.trackers[tr.ID]; exists {
-		return nil, fmt.Errorf("fake: duplicate tracker id %s", tr.ID)
+		return nil, fmt.Errorf("memstore: duplicate tracker id %s", tr.ID)
 	}
 	if tr.BaseCurrency == "" {
 		tr.BaseCurrency = "USD"
@@ -573,10 +608,10 @@ func (t *fakeTx) UpsertTracker(ctx context.Context, tr core.Tracker) (*core.Trac
 	return &cp, nil
 }
 
-func (t *fakeTx) UpdateTrackerUserFields(ctx context.Context, id string, notes *string, tags []string, archived bool) error {
+func (t *storeTx) UpdateTrackerUserFields(ctx context.Context, id string, notes *string, tags []string, archived bool) error {
 	tr, ok := t.f.trackers[id]
 	if !ok {
-		return ErrNotFound
+		return store.ErrNotFound
 	}
 	tr.Notes = cloneStringPtr(notes)
 	tr.Tags = normalizeTags(tags)
@@ -586,13 +621,13 @@ func (t *fakeTx) UpdateTrackerUserFields(ctx context.Context, id string, notes *
 	return t.f.runHook("tracker.update")
 }
 
-func (t *fakeTx) SetDirtyFrom(ctx context.Context, id string, date core.Date) error {
+func (t *storeTx) SetDirtyFrom(ctx context.Context, id string, date core.Date) error {
 	if !date.Valid() {
-		return fmt.Errorf("fake: invalid date %q", date)
+		return fmt.Errorf("memstore: invalid date %q", date)
 	}
 	tr, ok := t.f.trackers[id]
 	if !ok {
-		return ErrNotFound
+		return store.ErrNotFound
 	}
 	if tr.ValuationDirtyFrom == nil || date < *tr.ValuationDirtyFrom {
 		d := date
@@ -603,26 +638,26 @@ func (t *fakeTx) SetDirtyFrom(ctx context.Context, id string, date core.Date) er
 	return t.f.runHook("tracker.set_dirty")
 }
 
-func (t *fakeTx) GetEntryActiveByID(ctx context.Context, id string) (*core.Entry, error) {
+func (t *storeTx) GetEntryActiveByID(ctx context.Context, id string) (*core.Entry, error) {
 	e, ok := t.f.entries[id]
 	if !ok || e.DeletedAt != nil {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneEntry(e)
 	return &cp, nil
 }
 
-func (t *fakeTx) GetEntryByExternalID(ctx context.Context, trackerID, externalID string) (*core.Entry, error) {
+func (t *storeTx) GetEntryByExternalID(ctx context.Context, trackerID, externalID string) (*core.Entry, error) {
 	for _, e := range t.f.entries {
 		if e.TrackerID == trackerID && e.ExternalID != nil && *e.ExternalID == externalID {
 			cp := cloneEntry(e)
 			return &cp, nil
 		}
 	}
-	return nil, ErrNotFound
+	return nil, store.ErrNotFound
 }
 
-func (t *fakeTx) ListOpenEntriesByTracker(ctx context.Context, trackerID string) ([]core.Entry, error) {
+func (t *storeTx) ListOpenEntriesByTracker(ctx context.Context, trackerID string) ([]core.Entry, error) {
 	out := make([]core.Entry, 0)
 	for _, e := range t.f.entries {
 		if e.TrackerID == trackerID && e.DeletedAt == nil && e.RemainingQuantity.IsPositive() {
@@ -633,14 +668,14 @@ func (t *fakeTx) ListOpenEntriesByTracker(ctx context.Context, trackerID string)
 	return out, nil
 }
 
-func (t *fakeTx) InsertEntry(ctx context.Context, e core.Entry) error {
+func (t *storeTx) InsertEntry(ctx context.Context, e core.Entry) error {
 	if _, exists := t.f.entries[e.ID]; exists {
-		return fmt.Errorf("fake: duplicate entry id %s", e.ID)
+		return fmt.Errorf("memstore: duplicate entry id %s", e.ID)
 	}
 	if e.ExternalID != nil {
 		for _, other := range t.f.entries {
 			if other.TrackerID == e.TrackerID && other.ExternalID != nil && *other.ExternalID == *e.ExternalID {
-				return fmt.Errorf("fake: duplicate entry external_id %s", *e.ExternalID)
+				return fmt.Errorf("memstore: duplicate entry external_id %s", *e.ExternalID)
 			}
 		}
 	}
@@ -654,7 +689,7 @@ func (t *fakeTx) InsertEntry(ctx context.Context, e core.Entry) error {
 	return t.f.runHook("entry.insert")
 }
 
-func (t *fakeTx) UpdateEntry(ctx context.Context, e core.Entry) error {
+func (t *storeTx) UpdateEntry(ctx context.Context, e core.Entry) error {
 	cur, ok := t.f.entries[e.ID]
 	if !ok || cur.DeletedAt != nil {
 		return nil // mimics UPDATE ... WHERE deleted_at IS NULL affecting 0 rows
@@ -678,7 +713,7 @@ func (t *fakeTx) UpdateEntry(ctx context.Context, e core.Entry) error {
 	return t.f.runHook("entry.update")
 }
 
-func (t *fakeTx) UpdateEntryRemaining(ctx context.Context, id string, remaining decimal.Decimal, status core.EntryStatus) error {
+func (t *storeTx) UpdateEntryRemaining(ctx context.Context, id string, remaining decimal.Decimal, status core.EntryStatus) error {
 	cur, ok := t.f.entries[id]
 	if !ok || cur.DeletedAt != nil {
 		return nil
@@ -690,10 +725,10 @@ func (t *fakeTx) UpdateEntryRemaining(ctx context.Context, id string, remaining 
 	return t.f.runHook("entry.update_remaining")
 }
 
-func (t *fakeTx) SoftDeleteEntry(ctx context.Context, id string, deletedAt time.Time) error {
+func (t *storeTx) SoftDeleteEntry(ctx context.Context, id string, deletedAt time.Time) error {
 	cur, ok := t.f.entries[id]
 	if !ok || cur.DeletedAt != nil {
-		return ErrNotFound
+		return store.ErrNotFound
 	}
 	d := deletedAt
 	cur.DeletedAt = &d
@@ -701,15 +736,15 @@ func (t *fakeTx) SoftDeleteEntry(ctx context.Context, id string, deletedAt time.
 	return t.f.runHook("entry.delete")
 }
 
-func (t *fakeTx) InsertHistory(ctx context.Context, h core.EntrySLTPHistory) error {
+func (t *storeTx) InsertHistory(ctx context.Context, h core.EntrySLTPHistory) error {
 	if _, ok := t.f.entries[h.EntryID]; !ok {
-		return fmt.Errorf("fake: history for unknown entry %s", h.EntryID)
+		return fmt.Errorf("memstore: history for unknown entry %s", h.EntryID)
 	}
 	t.f.histories[h.EntryID] = append(t.f.histories[h.EntryID], cloneHistory(h))
 	return t.f.runHook("history.insert")
 }
 
-func (t *fakeTx) ListHistoryByEntries(ctx context.Context, entryIDs []string) ([]core.EntrySLTPHistory, error) {
+func (t *storeTx) ListHistoryByEntries(ctx context.Context, entryIDs []string) ([]core.EntrySLTPHistory, error) {
 	out := make([]core.EntrySLTPHistory, 0)
 	for _, id := range entryIDs {
 		out = append(out, cloneHistories(t.f.histories[id])...)
@@ -723,20 +758,20 @@ func (t *fakeTx) ListHistoryByEntries(ctx context.Context, entryIDs []string) ([
 	return out, nil
 }
 
-func (t *fakeTx) GetExitActiveByID(ctx context.Context, id string) (*core.Exit, error) {
+func (t *storeTx) GetExitActiveByID(ctx context.Context, id string) (*core.Exit, error) {
 	ex, ok := t.f.exits[id]
 	if !ok || ex.DeletedAt != nil {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneExit(ex)
 	return &cp, nil
 }
 
-func (t *fakeTx) ListExitsByEntry(ctx context.Context, entryID string, includeDeleted bool) ([]core.Exit, error) {
+func (t *storeTx) ListExitsByEntry(ctx context.Context, entryID string, includeDeleted bool) ([]core.Exit, error) {
 	return listExitsFor(t.f.exits, entryID, includeDeleted), nil
 }
 
-func (t *fakeTx) ListExitsByExternalID(ctx context.Context, trackerID, externalID string) ([]core.Exit, error) {
+func (t *storeTx) ListExitsByExternalID(ctx context.Context, trackerID, externalID string) ([]core.Exit, error) {
 	out := make([]core.Exit, 0)
 	for _, ex := range t.f.exits {
 		if ex.TrackerID == trackerID && ex.ExternalID != nil && *ex.ExternalID == externalID {
@@ -747,15 +782,15 @@ func (t *fakeTx) ListExitsByExternalID(ctx context.Context, trackerID, externalI
 	return out, nil
 }
 
-func (t *fakeTx) InsertExit(ctx context.Context, e core.Exit) error {
+func (t *storeTx) InsertExit(ctx context.Context, e core.Exit) error {
 	if _, exists := t.f.exits[e.ID]; exists {
-		return fmt.Errorf("fake: duplicate exit id %s", e.ID)
+		return fmt.Errorf("memstore: duplicate exit id %s", e.ID)
 	}
 	if e.ExternalID != nil {
 		for _, other := range t.f.exits {
 			if other.TrackerID == e.TrackerID && other.EntryID == e.EntryID &&
 				other.ExternalID != nil && *other.ExternalID == *e.ExternalID {
-				return fmt.Errorf("fake: duplicate exit external_id %s for entry %s", *e.ExternalID, e.EntryID)
+				return fmt.Errorf("memstore: duplicate exit external_id %s for entry %s", *e.ExternalID, e.EntryID)
 			}
 		}
 	}
@@ -769,7 +804,7 @@ func (t *fakeTx) InsertExit(ctx context.Context, e core.Exit) error {
 	return t.f.runHook("exit.insert")
 }
 
-func (t *fakeTx) UpdateExit(ctx context.Context, e core.Exit) error {
+func (t *storeTx) UpdateExit(ctx context.Context, e core.Exit) error {
 	cur, ok := t.f.exits[e.ID]
 	if !ok || cur.DeletedAt != nil {
 		return nil
@@ -788,10 +823,10 @@ func (t *fakeTx) UpdateExit(ctx context.Context, e core.Exit) error {
 	return t.f.runHook("exit.update")
 }
 
-func (t *fakeTx) SoftDeleteExit(ctx context.Context, id string, deletedAt time.Time) error {
+func (t *storeTx) SoftDeleteExit(ctx context.Context, id string, deletedAt time.Time) error {
 	cur, ok := t.f.exits[id]
 	if !ok || cur.DeletedAt != nil {
-		return ErrNotFound
+		return store.ErrNotFound
 	}
 	d := deletedAt
 	cur.DeletedAt = &d
@@ -799,33 +834,33 @@ func (t *fakeTx) SoftDeleteExit(ctx context.Context, id string, deletedAt time.T
 	return t.f.runHook("exit.delete")
 }
 
-func (t *fakeTx) GetCashFlowActiveByID(ctx context.Context, id string) (*core.CashFlow, error) {
+func (t *storeTx) GetCashFlowActiveByID(ctx context.Context, id string) (*core.CashFlow, error) {
 	cf, ok := t.f.cashFlows[id]
 	if !ok || cf.DeletedAt != nil {
-		return nil, ErrNotFound
+		return nil, store.ErrNotFound
 	}
 	cp := cloneCashFlow(cf)
 	return &cp, nil
 }
 
-func (t *fakeTx) FindCashFlowByExternalID(ctx context.Context, trackerID, externalID string) (*core.CashFlow, error) {
+func (t *storeTx) FindCashFlowByExternalID(ctx context.Context, trackerID, externalID string) (*core.CashFlow, error) {
 	for _, cf := range t.f.cashFlows {
 		if cf.TrackerID == trackerID && cf.ExternalID != nil && *cf.ExternalID == externalID {
 			cp := cloneCashFlow(cf)
 			return &cp, nil
 		}
 	}
-	return nil, ErrNotFound
+	return nil, store.ErrNotFound
 }
 
-func (t *fakeTx) InsertCashFlow(ctx context.Context, cf core.CashFlow) error {
+func (t *storeTx) InsertCashFlow(ctx context.Context, cf core.CashFlow) error {
 	if _, exists := t.f.cashFlows[cf.ID]; exists {
-		return fmt.Errorf("fake: duplicate cash flow id %s", cf.ID)
+		return fmt.Errorf("memstore: duplicate cash flow id %s", cf.ID)
 	}
 	if cf.ExternalID != nil {
 		for _, other := range t.f.cashFlows {
 			if other.TrackerID == cf.TrackerID && other.ExternalID != nil && *other.ExternalID == *cf.ExternalID {
-				return fmt.Errorf("fake: duplicate cash flow external_id %s", *cf.ExternalID)
+				return fmt.Errorf("memstore: duplicate cash flow external_id %s", *cf.ExternalID)
 			}
 		}
 	}
@@ -839,7 +874,7 @@ func (t *fakeTx) InsertCashFlow(ctx context.Context, cf core.CashFlow) error {
 	return t.f.runHook("cash_flow.insert")
 }
 
-func (t *fakeTx) UpdateCashFlow(ctx context.Context, cf core.CashFlow) error {
+func (t *storeTx) UpdateCashFlow(ctx context.Context, cf core.CashFlow) error {
 	cur, ok := t.f.cashFlows[cf.ID]
 	if !ok || cur.DeletedAt != nil {
 		return nil
@@ -854,10 +889,10 @@ func (t *fakeTx) UpdateCashFlow(ctx context.Context, cf core.CashFlow) error {
 	return t.f.runHook("cash_flow.update")
 }
 
-func (t *fakeTx) SoftDeleteCashFlow(ctx context.Context, id string, deletedAt time.Time) error {
+func (t *storeTx) SoftDeleteCashFlow(ctx context.Context, id string, deletedAt time.Time) error {
 	cur, ok := t.f.cashFlows[id]
 	if !ok || cur.DeletedAt != nil {
-		return ErrNotFound
+		return store.ErrNotFound
 	}
 	d := deletedAt
 	cur.DeletedAt = &d
@@ -865,10 +900,97 @@ func (t *fakeTx) SoftDeleteCashFlow(ctx context.Context, id string, deletedAt ti
 	return t.f.runHook("cash_flow.delete")
 }
 
-func (t *fakeTx) InsertAudit(ctx context.Context, a core.AuditLog) error {
+func (t *storeTx) InsertAudit(ctx context.Context, a core.AuditLog) error {
 	t.f.audits = append(t.f.audits, cloneAudit(a))
 	return t.f.runHook("audit.insert")
 }
 
-var _ Store = (*fakeStore)(nil)
-var _ Tx = (*fakeTx)(nil)
+// --- deep-copy helpers (mirror services clone helpers) ---
+
+func cloneStringPtr(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneDecPtr(p *decimal.Decimal) *decimal.Decimal {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneTimePtr(p *time.Time) *time.Time {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func normalizeTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make([]string, len(tags))
+	copy(out, tags)
+	return out
+}
+
+func cloneTracker(t core.Tracker) core.Tracker {
+	t.StrategyName = cloneStringPtr(t.StrategyName)
+	t.RunID = cloneStringPtr(t.RunID)
+	t.BrokerAccount = cloneStringPtr(t.BrokerAccount)
+	if t.Meta != nil {
+		t.Meta = append(json.RawMessage(nil), t.Meta...)
+	}
+	t.Notes = cloneStringPtr(t.Notes)
+	t.Tags = normalizeTags(t.Tags)
+	t.EndedAt = cloneTimePtr(t.EndedAt)
+	if t.ValuationDirtyFrom != nil {
+		v := *t.ValuationDirtyFrom
+		t.ValuationDirtyFrom = &v
+	}
+	return t
+}
+
+func cloneEntry(e core.Entry) core.Entry {
+	e.ExternalID = cloneStringPtr(e.ExternalID)
+	e.OrderRef = cloneStringPtr(e.OrderRef)
+	e.InitialSL = cloneDecPtr(e.InitialSL)
+	e.InitialTP = cloneDecPtr(e.InitialTP)
+	e.CurrentSL = cloneDecPtr(e.CurrentSL)
+	e.CurrentTP = cloneDecPtr(e.CurrentTP)
+	e.Notes = cloneStringPtr(e.Notes)
+	e.Tags = normalizeTags(e.Tags)
+	e.DeletedAt = cloneTimePtr(e.DeletedAt)
+	return e
+}
+
+func cloneExit(e core.Exit) core.Exit {
+	e.ExternalID = cloneStringPtr(e.ExternalID)
+	e.RealizedR = cloneDecPtr(e.RealizedR)
+	e.Notes = cloneStringPtr(e.Notes)
+	e.DeletedAt = cloneTimePtr(e.DeletedAt)
+	return e
+}
+
+func cloneCashFlow(cf core.CashFlow) core.CashFlow {
+	cf.Symbol = cloneStringPtr(cf.Symbol)
+	cf.ExternalID = cloneStringPtr(cf.ExternalID)
+	cf.Note = cloneStringPtr(cf.Note)
+	cf.DeletedAt = cloneTimePtr(cf.DeletedAt)
+	return cf
+}
+
+func cloneHistory(h core.EntrySLTPHistory) core.EntrySLTPHistory {
+	h.OldPrice = cloneDecPtr(h.OldPrice)
+	h.NewPrice = cloneDecPtr(h.NewPrice)
+	return h
+}
+
+var _ store.Store = (*Store)(nil)
+var _ store.Tx = (*storeTx)(nil)

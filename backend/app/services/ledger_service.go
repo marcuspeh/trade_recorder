@@ -159,6 +159,11 @@ func defaultSource(actor core.Actor, tracker *core.Tracker) core.Source {
 	return core.SourceManual
 }
 
+// warningsForEntry computes the non-fatal SL/TP warnings from the entry's
+// CURRENT levels. On create current_sl/current_tp equal initial_sl/initial_tp;
+// on patch, warnings reflect the levels in effect after the mutation (including
+// a current-level correction, clearing via null, or an initial correction that
+// auto-moves an untouched current level).
 func warningsForEntry(e core.Entry, now time.Time) []core.WarningCode {
 	_, warnings, err := core.ValidateEntryInput(core.EntryInput{
 		Symbol:     e.Symbol,
@@ -167,8 +172,8 @@ func warningsForEntry(e core.Entry, now time.Time) []core.WarningCode {
 		Price:      e.EntryPrice,
 		ExecutedAt: e.EntryTime,
 		Commission: e.Commission,
-		InitialSL:  e.InitialSL,
-		InitialTP:  e.InitialTP,
+		InitialSL:  e.CurrentSL,
+		InitialTP:  e.CurrentTP,
 	}, now)
 	if err != nil {
 		return nil

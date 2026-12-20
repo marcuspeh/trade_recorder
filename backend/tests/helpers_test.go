@@ -1,0 +1,446 @@
+package tests
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/marcuspeh/trade_recorder/backend/app/api"
+	"github.com/marcuspeh/trade_recorder/backend/app/core"
+	"github.com/marcuspeh/trade_recorder/backend/app/database/models"
+	"github.com/marcuspeh/trade_recorder/backend/app/middleware"
+	"github.com/marcuspeh/trade_recorder/backend/app/services"
+	"github.com/marcuspeh/trade_recorder/backend/internal/memstore"
+)
+
+var (
+	tNow       = time.Date(2026, 12, 20, 20, 0, 0, 0, time.UTC)
+	tStarted   = time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC)
+	tEntryTime = time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC)
+	tExit1     = time.Date(2026, 12, 15, 16, 0, 0, 0, time.UTC)
+	tExit2     = time.Date(2026, 12, 16, 16, 0, 0, 0, time.UTC)
+	tExit3     = time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)
+)
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError + 1}))
+}
+
+func fmtTime(t time.Time) string {
+	return t.UTC().Format(time.RFC3339Nano)
+}
+
+func mustDec(t *testing.T, s string) decimal.Decimal {
+	t.Helper()
+	d, err := decimal.NewFromString(s)
+	if err != nil {
+		t.Fatalf("decimal %q: %v", s, err)
+	}
+	return d
+}
+
+// --- in-memory IdempotencyStore for tests ---
+
+type memIdemStore struct {
+	mu      sync.Mutex
+	records map[string]models.IdempotencyKey
+}
+
+func newMemIdemStore() *memIdemStore {
+	return &memIdemStore{records: make(map[string]models.IdempotencyKey)}
+}
+
+func (s *memIdemStore) Get(_ context.Context, key string) (*models.IdempotencyKey, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[key]
+	if !ok {
+		return nil, middleware.ErrNotFound
+	}
+	cp := rec
+	cp.ResponseBody = append(json.RawMessage(nil), rec.ResponseBody...)
+	return &cp, nil
+}
+
+func (s *memIdemStore) Reserve(_ context.Context, rec models.IdempotencyKey) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.records[rec.Key]; exists {
+		return middleware.ErrDuplicateKey
+	}
+	s.records[rec.Key] = models.IdempotencyKey{
+		Key:         rec.Key,
+		Method:      rec.Method,
+		Path:        rec.Path,
+		RequestHash: rec.RequestHash,
+		CreatedAt:   rec.CreatedAt,
+	}
+	return nil
+}
+
+func (s *memIdemStore) Complete(_ context.Context, key string, createdAt time.Time, statusCode int, responseBody json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[key]
+	if !ok || rec.StatusCode != 0 || !rec.CreatedAt.Equal(createdAt) {
+		return nil
+	}
+	rec.StatusCode = statusCode
+	rec.ResponseBody = append(json.RawMessage(nil), responseBody...)
+	s.records[key] = rec
+	return nil
+}
+
+func (s *memIdemStore) Release(_ context.Context, key string, createdAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rec, ok := s.records[key]; ok && rec.StatusCode == 0 && rec.CreatedAt.Equal(createdAt) {
+		delete(s.records, key)
+	}
+	return nil
+}
+
+func (s *memIdemStore) ReleaseStale(_ context.Context, key string, cutoff time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.records[key]
+	if !ok || rec.StatusCode != 0 || rec.CreatedAt.After(cutoff) {
+		return false, nil
+	}
+	delete(s.records, key)
+	return true, nil
+}
+
+var _ middleware.IdempotencyStore = (*memIdemStore)(nil)
+
+// --- daily reader and DB pinger fakes ---
+
+type fakeDaily struct {
+	mu   sync.Mutex
+	rows map[string][]core.DailyRow
+	err  error
+}
+
+func (f *fakeDaily) List(_ context.Context, trackerID string) ([]core.DailyRow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	return append([]core.DailyRow(nil), f.rows[trackerID]...), nil
+}
+
+func (f *fakeDaily) Set(trackerID string, rows ...core.DailyRow) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rows[trackerID] = append([]core.DailyRow(nil), rows...)
+}
+
+type fakePinger struct {
+	mu    sync.Mutex
+	err   error
+	calls int
+}
+
+func (p *fakePinger) PingContext(_ context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	return p.err
+}
+
+func (p *fakePinger) SetErr(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.err = err
+}
+
+func (p *fakePinger) Calls() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+// --- test environment ---
+
+type testEnv struct {
+	t      *testing.T
+	now    time.Time
+	store  *memstore.Store
+	svc    *services.LedgerService
+	daily  *fakeDaily
+	pinger *fakePinger
+	idem   *memIdemStore
+	router http.Handler
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	env := &testEnv{
+		t:      t,
+		now:    tNow,
+		daily:  &fakeDaily{rows: make(map[string][]core.DailyRow)},
+		pinger: &fakePinger{},
+		idem:   newMemIdemStore(),
+	}
+	env.store = memstore.New(func() time.Time { return env.now })
+	env.svc = services.NewLedgerService(env.store, services.Config{
+		Now:    func() time.Time { return env.now },
+		Logger: discardLogger(),
+	})
+	env.router = api.NewRouter(api.Deps{
+		Service:     env.svc,
+		Store:       env.store,
+		Daily:       env.daily,
+		DB:          env.pinger,
+		Logger:      discardLogger(),
+		Idempotency: env.idem,
+	})
+	return env
+}
+
+type reqOption func(*http.Request)
+
+func withActor(a string) reqOption {
+	return func(r *http.Request) { r.Header.Set("X-Actor", a) }
+}
+
+func withIdemKey(k string) reqOption {
+	return func(r *http.Request) { r.Header.Set("Idempotency-Key", k) }
+}
+
+func withRequestID(id string) reqOption {
+	return func(r *http.Request) { r.Header.Set("X-Request-ID", id) }
+}
+
+func (e *testEnv) do(method, path string, body any, opts ...reqOption) *httptest.ResponseRecorder {
+	e.t.Helper()
+	var rdr io.Reader
+	switch b := body.(type) {
+	case nil:
+	case string:
+		rdr = strings.NewReader(b)
+	case []byte:
+		rdr = bytes.NewReader(b)
+	default:
+		raw, err := json.Marshal(b)
+		if err != nil {
+			e.t.Fatalf("marshal request body: %v", err)
+		}
+		rdr = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, rdr)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for _, opt := range opts {
+		opt(req)
+	}
+	rec := httptest.NewRecorder()
+	e.router.ServeHTTP(rec, req)
+	return rec
+}
+
+// --- response assertion helpers ---
+
+func decodeBodyAny(t *testing.T, rec *httptest.ResponseRecorder) any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(rec.Body.Bytes()))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		t.Fatalf("decode response body %q: %v", rec.Body.String(), err)
+	}
+	return v
+}
+
+func decodeObject(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
+	t.Helper()
+	v := decodeBodyAny(t, rec)
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("response body is not a JSON object: %s", rec.Body.String())
+	}
+	return m
+}
+
+func asMap(t *testing.T, v any, name string) map[string]any {
+	t.Helper()
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("%s: expected object, got %T (%v)", name, v, v)
+	}
+	return m
+}
+
+func asSlice(t *testing.T, v any, name string) []any {
+	t.Helper()
+	s, ok := v.([]any)
+	if !ok {
+		t.Fatalf("%s: expected array, got %T (%v)", name, v, v)
+	}
+	return s
+}
+
+func assertStatus(t *testing.T, rec *httptest.ResponseRecorder, want int) {
+	t.Helper()
+	if rec.Code != want {
+		t.Fatalf("status = %d, want %d; body = %s", rec.Code, want, rec.Body.String())
+	}
+}
+
+func assertContentTypeJSON(t *testing.T, rec *httptest.ResponseRecorder) {
+	t.Helper()
+	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+}
+
+func assertString(t *testing.T, m map[string]any, key, want string) {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("field %q missing in %v", key, m)
+	}
+	s, ok := v.(string)
+	if !ok {
+		t.Fatalf("field %q = %#v, want string %q", key, v, want)
+	}
+	if s != want {
+		t.Fatalf("field %q = %q, want %q", key, s, want)
+	}
+}
+
+func assertNum(t *testing.T, m map[string]any, key, want string) {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("field %q missing in %v", key, m)
+	}
+	n, ok := v.(json.Number)
+	if !ok {
+		t.Fatalf("field %q = %#v, want JSON number %q", key, v, want)
+	}
+	if string(n) != want {
+		t.Fatalf("field %q = %s, want %s", key, n, want)
+	}
+}
+
+func assertBool(t *testing.T, m map[string]any, key string, want bool) {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("field %q missing in %v", key, m)
+	}
+	b, ok := v.(bool)
+	if !ok {
+		t.Fatalf("field %q = %#v, want bool %v", key, v, want)
+	}
+	if b != want {
+		t.Fatalf("field %q = %v, want %v", key, b, want)
+	}
+}
+
+func assertNull(t *testing.T, m map[string]any, key string) {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("field %q missing in %v", key, m)
+	}
+	if v != nil {
+		t.Fatalf("field %q = %#v, want null", key, v)
+	}
+}
+
+func assertNotNilString(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("field %q missing in %v", key, m)
+	}
+	s, ok := v.(string)
+	if !ok || s == "" {
+		t.Fatalf("field %q = %#v, want non-empty string", key, v)
+	}
+	return s
+}
+
+func assertStringField(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key]
+	if !ok {
+		t.Fatalf("field %q missing in %v", key, m)
+	}
+	s, ok := v.(string)
+	if !ok {
+		t.Fatalf("field %q = %#v, want string", key, v)
+	}
+	return s
+}
+
+func requireErrorEnvelope(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) map[string]any {
+	t.Helper()
+	assertStatus(t, rec, status)
+	assertContentTypeJSON(t, rec)
+	m := decodeObject(t, rec)
+	assertString(t, m, "error", code)
+	if msg, ok := m["message"].(string); !ok || msg == "" {
+		t.Fatalf("error envelope message = %#v, want non-empty string", m["message"])
+	}
+	return m
+}
+
+func requireDetails(t *testing.T, env map[string]any) map[string]any {
+	t.Helper()
+	v, ok := env["details"]
+	if !ok || v == nil {
+		t.Fatalf("error envelope has no details: %v", env)
+	}
+	return asMap(t, v, "details")
+}
+
+func requireValidationError(t *testing.T, rec *httptest.ResponseRecorder, field string) map[string]any {
+	t.Helper()
+	env := requireErrorEnvelope(t, rec, http.StatusBadRequest, "validation_error")
+	details := requireDetails(t, env)
+	assertString(t, details, "field", field)
+	return env
+}
+
+// --- common request builders ---
+
+func trackerUpsertBody(mode, name string) map[string]any {
+	return map[string]any{
+		"mode":       mode,
+		"name":       name,
+		"started_at": fmtTime(tStarted),
+	}
+}
+
+func (e *testEnv) createTracker(key string) string {
+	e.t.Helper()
+	rec := e.do(http.MethodPut, "/api/v1/trackers/"+key, trackerUpsertBody("live", "Test Tracker"), withActor("framework"))
+	assertStatus(e.t, rec, http.StatusCreated)
+	body := decodeObject(e.t, rec)
+	return assertStringField(e.t, body, "id")
+}
+
+func entryRequestBody(symbol, side string, quantity, price any, at time.Time) map[string]any {
+	return map[string]any{
+		"symbol":      symbol,
+		"side":        side,
+		"quantity":    quantity,
+		"price":       price,
+		"executed_at": fmtTime(at),
+	}
+}

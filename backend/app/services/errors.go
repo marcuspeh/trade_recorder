@@ -21,10 +21,7 @@ import (
 //
 // Unexpected errors (database/IO) are returned as-is and map to 500.
 
-// ErrNotFound is returned (wrapped) when a tracker, entry, exit or cash flow
-// does not exist or is soft-deleted (for operations that only act on active
-// rows). Test with errors.Is.
-var ErrNotFound = errors.New("services: not found")
+// ErrNotFound is declared in store.go (aliased from internal/store).
 
 // ErrFingerprintMismatch is returned when a POST with an external_id matches an
 // active existing record but the request's economically relevant normalized

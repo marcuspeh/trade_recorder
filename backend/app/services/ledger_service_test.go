@@ -14,6 +14,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/marcuspeh/trade_recorder/backend/app/core"
+	"github.com/marcuspeh/trade_recorder/backend/internal/memstore"
 )
 
 // --- test harness and helpers ---
@@ -22,7 +23,7 @@ type testHarness struct {
 	t            *testing.T
 	ctx          context.Context
 	now          time.Time
-	store        *fakeStore
+	store        *memstore.Store
 	svc          *LedgerService
 	triggerCalls []string
 	triggerErr   error
@@ -41,7 +42,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		ctx: context.Background(),
 		now: time.Date(2026, 12, 20, 20, 0, 0, 0, time.UTC),
 	}
-	h.store = newFakeStore(func() time.Time { return h.now })
+	h.store = memstore.New(func() time.Time { return h.now })
 	h.svc = NewLedgerService(h.store, Config{
 		Now: func() time.Time { return h.now },
 		Trigger: ValuationTriggerFunc(func(ctx context.Context, trackerID string) error {
@@ -103,7 +104,7 @@ func (h *testHarness) seedTracker() *core.Tracker {
 // reset clears setup side effects (audit rows, dirty marker, trigger calls) so
 // a test can assert on the operation under test in isolation.
 func (h *testHarness) reset(trackerID string) {
-	h.store.resetSetup(true, trackerID)
+	h.store.ResetSetup(true, trackerID)
 	h.triggerCalls = nil
 	h.triggerErr = nil
 	h.triggerHook = nil
@@ -239,7 +240,7 @@ func assertDecPtrNil(t *testing.T, label string, got *decimal.Decimal) {
 
 func assertDirty(t *testing.T, h *testHarness, trackerID, want string) {
 	t.Helper()
-	got := h.store.dirtyFrom(trackerID)
+	got := h.store.DirtyFrom(trackerID)
 	if want == "" {
 		if got != nil {
 			t.Fatalf("dirty marker = %s, want nil", *got)
@@ -332,7 +333,7 @@ func TestUpsertTrackerCreateUpdatePreservesUserFieldsAndAudits(t *testing.T) {
 	}
 
 	// User-owned PATCH sets notes/tags/archived without touching dirty.
-	h.store.resetSetup(true, tr.ID)
+	h.store.ResetSetup(true, tr.ID)
 	h.triggerCalls = nil
 	patched, err := h.svc.PatchTracker(h.ctx, tr.ID, TrackerPatch{
 		Notes:    Some(ptr("my notes")),
@@ -362,7 +363,7 @@ func TestUpsertTrackerCreateUpdatePreservesUserFieldsAndAudits(t *testing.T) {
 	// Framework upsert again: overwrites framework fields, preserves user
 	// fields, updates last_seen_at, no dirty since range unchanged.
 	h.now = h.now.Add(2 * time.Hour)
-	h.store.resetSetup(true, tr.ID)
+	h.store.ResetSetup(true, tr.ID)
 	h.triggerCalls = nil
 	tr2, created2, err := h.svc.UpsertTracker(h.ctx, "strat-a", TrackerInput{
 		Mode:          core.ModeBacktest,
@@ -422,7 +423,7 @@ func TestUpsertTrackerRangeChangeSetsDirtyFromMinOldNew(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
-	h.store.resetSetup(true, tr.ID)
+	h.store.ResetSetup(true, tr.ID)
 	h.triggerCalls = nil
 
 	// started_at moves later: min(old Dec 5, new Dec 8) = Dec 5.
@@ -438,7 +439,7 @@ func TestUpsertTrackerRangeChangeSetsDirtyFromMinOldNew(t *testing.T) {
 	}
 
 	// started_at moves earlier: min(old Dec 8, new Dec 1) = Dec 1.
-	h.store.resetSetup(false, tr.ID)
+	h.store.ResetSetup(false, tr.ID)
 	h.triggerCalls = nil
 	_, _, err = h.svc.UpsertTracker(h.ctx, "range-key", TrackerInput{
 		Mode: core.ModeBacktest, Name: "Range", StartedAt: time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC),
@@ -449,7 +450,7 @@ func TestUpsertTrackerRangeChangeSetsDirtyFromMinOldNew(t *testing.T) {
 	assertDirty(t, h, tr.ID, "2026-12-01")
 
 	// ended_at changes: dirty from earliest boundary (started_at Dec 1).
-	h.store.resetSetup(false, tr.ID)
+	h.store.ResetSetup(false, tr.ID)
 	ended := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
 	_, _, err = h.svc.UpsertTracker(h.ctx, "range-key", TrackerInput{
 		Mode: core.ModeBacktest, Name: "Range", StartedAt: time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC), EndedAt: &ended,
@@ -460,7 +461,7 @@ func TestUpsertTrackerRangeChangeSetsDirtyFromMinOldNew(t *testing.T) {
 	assertDirty(t, h, tr.ID, "2026-12-01")
 
 	// LEAST semantics: an earlier dirty marker is never overwritten by a later one.
-	h.store.resetSetup(false, tr.ID)
+	h.store.ResetSetup(false, tr.ID)
 	_ = h.store.WithTrackerTx(h.ctx, tr.ID, func(tx Tx, _ *core.Tracker) error {
 		return tx.SetDirtyFrom(h.ctx, tr.ID, "2026-11-30")
 	})
@@ -551,7 +552,7 @@ func TestCreateEntryWarningsReplayMismatchDeletedAndAuditDirty(t *testing.T) {
 	assertSnapshotString(t, audits[0].After, "entry_time", rfc3339Time(tEntry))
 
 	// Idempotent replay: same economic fields, different non-economic fields.
-	h.store.resetSetup(true, tr.ID)
+	h.store.ResetSetup(true, tr.ID)
 	h.triggerCalls = nil
 	replay := in
 	replay.OrderRef = ptr("different-ref")
@@ -606,7 +607,7 @@ func TestCreateEntryWarningsReplayMismatchDeletedAndAuditDirty(t *testing.T) {
 	if err := h.svc.DeleteEntry(h.ctx, e2.ID, core.ActorUI); err != nil {
 		t.Fatalf("DeleteEntry: %v", err)
 	}
-	h.store.resetSetup(true, tr.ID)
+	h.store.ResetSetup(true, tr.ID)
 	h.triggerCalls = nil
 	_, _, _, err = h.svc.CreateEntry(h.ctx, tr.ID, badLevels, core.ActorFramework)
 	var dre *DeletedRecordError
@@ -622,7 +623,7 @@ func TestCreateEntryWarningsReplayMismatchDeletedAndAuditDirty(t *testing.T) {
 	if len(h.audits(EntityEntry)) != 0 {
 		t.Fatal("deleted conflict wrote audit row")
 	}
-	if got := h.store.activeExitCount(); got != 0 {
+	if got := h.store.ActiveExitCount(); got != 0 {
 		t.Fatalf("active exits = %d", got)
 	}
 
@@ -768,7 +769,7 @@ func TestPatchEntryCurrentLevelsIdempotentHistoryAndNoDirty(t *testing.T) {
 	}
 	assertDecPtrEqual(t, "current_sl", updated.CurrentSL, "97")
 	assertDecPtrEqual(t, "initial_sl unchanged", updated.InitialSL, "95")
-	rows := h.store.historyRows(e.ID)
+	rows := h.store.HistoryRows(e.ID)
 	if len(rows) != 1 {
 		t.Fatalf("history rows = %d, want 1", len(rows))
 	}
@@ -799,7 +800,7 @@ func TestPatchEntryCurrentLevelsIdempotentHistoryAndNoDirty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PatchEntry repeat: %v", err)
 	}
-	if n := h.store.historyCount(e.ID); n != 1 {
+	if n := h.store.HistoryCount(e.ID); n != 1 {
 		t.Fatalf("history count after repeat = %d, want 1", n)
 	}
 	if len(h.audits(EntityEntry)) != 1 {
@@ -818,7 +819,7 @@ func TestPatchEntryCurrentLevelsIdempotentHistoryAndNoDirty(t *testing.T) {
 	}
 	assertDecPtrNil(t, "current_tp", updated3.CurrentTP)
 	assertDecPtrEqual(t, "initial_tp unchanged", updated3.InitialTP, "110")
-	rows = h.store.historyRows(e.ID)
+	rows = h.store.HistoryRows(e.ID)
 	if len(rows) != 2 {
 		t.Fatalf("history rows = %d, want 2", len(rows))
 	}
@@ -833,6 +834,79 @@ func TestPatchEntryCurrentLevelsIdempotentHistoryAndNoDirty(t *testing.T) {
 	assertDirty(t, h, tr.ID, "")
 	if len(h.triggerCalls) != 0 {
 		t.Fatal("clear TP triggered recompute")
+	}
+}
+
+func TestPatchEntryWarningsUseCurrentLevels(t *testing.T) {
+	h := newTestHarness(t)
+	tr := h.seedTracker()
+	e := h.createEntry(tr.ID, baseEntryInput(t, "AAPL", core.SideLong, "10", "100", "95", "110", tEntry))
+	h.reset(tr.ID)
+
+	// Current SL above entry -> SL_ABOVE_ENTRY even though initial_sl stays 95.
+	updated, warnings, err := h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{StopLoss: Some(mustDecPtr(t, "105"))}, core.ActorUI)
+	if err != nil {
+		t.Fatalf("PatchEntry SL above entry: %v", err)
+	}
+	if len(warnings) != 1 || warnings[0] != core.WarnSLAboveEntry {
+		t.Fatalf("warnings = %v, want [SL_ABOVE_ENTRY]", warnings)
+	}
+	assertDecPtrEqual(t, "current_sl", updated.CurrentSL, "105")
+	assertDecPtrEqual(t, "initial_sl unchanged", updated.InitialSL, "95")
+
+	// Current TP below entry -> SL_ABOVE_ENTRY then TP_BELOW_ENTRY.
+	updated, warnings, err = h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{TakeProfit: Some(mustDecPtr(t, "90"))}, core.ActorUI)
+	if err != nil {
+		t.Fatalf("PatchEntry TP below entry: %v", err)
+	}
+	if len(warnings) != 2 || warnings[0] != core.WarnSLAboveEntry || warnings[1] != core.WarnTPBelowEntry {
+		t.Fatalf("warnings = %v, want [SL_ABOVE_ENTRY TP_BELOW_ENTRY]", warnings)
+	}
+	assertDecPtrEqual(t, "current_tp", updated.CurrentTP, "90")
+
+	// Clearing current SL via null -> MISSING_SL then TP_BELOW_ENTRY.
+	updated, warnings, err = h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{StopLoss: Some[*decimal.Decimal](nil)}, core.ActorUI)
+	if err != nil {
+		t.Fatalf("PatchEntry clear SL: %v", err)
+	}
+	if len(warnings) != 2 || warnings[0] != core.WarnMissingSL || warnings[1] != core.WarnTPBelowEntry {
+		t.Fatalf("warnings = %v, want [MISSING_SL TP_BELOW_ENTRY]", warnings)
+	}
+	assertDecPtrNil(t, "current_sl", updated.CurrentSL)
+
+	// Clearing both current levels -> MISSING_SL, MISSING_TP.
+	updated, warnings, err = h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{TakeProfit: Some[*decimal.Decimal](nil)}, core.ActorUI)
+	if err != nil {
+		t.Fatalf("PatchEntry clear TP: %v", err)
+	}
+	if len(warnings) != 2 || warnings[0] != core.WarnMissingSL || warnings[1] != core.WarnMissingTP {
+		t.Fatalf("warnings = %v, want [MISSING_SL MISSING_TP]", warnings)
+	}
+	assertDecPtrNil(t, "current_tp", updated.CurrentTP)
+
+	// Initial-only correction that auto-moves an untouched current level is
+	// reflected in warnings (current == new initial).
+	e2 := h.createEntry(tr.ID, baseEntryInput(t, "MSFT", core.SideLong, "5", "100", "95", "110", tEntry))
+	updated, warnings, err = h.svc.PatchEntry(h.ctx, e2.ID, EntryPatch{InitialSL: Some(mustDecPtr(t, "105"))}, core.ActorUI)
+	if err != nil {
+		t.Fatalf("PatchEntry initial SL correction: %v", err)
+	}
+	assertDecPtrEqual(t, "initial_sl", updated.InitialSL, "105")
+	assertDecPtrEqual(t, "current_sl auto-moved", updated.CurrentSL, "105")
+	if len(warnings) != 1 || warnings[0] != core.WarnSLAboveEntry {
+		t.Fatalf("warnings after initial correction = %v, want [SL_ABOVE_ENTRY]", warnings)
+	}
+
+	// Moving current SL back leaves initial_sl=105 at its bad orientation, but
+	// warnings track current levels and are clean.
+	updated, warnings, err = h.svc.PatchEntry(h.ctx, e2.ID, EntryPatch{StopLoss: Some(mustDecPtr(t, "95"))}, core.ActorUI)
+	if err != nil {
+		t.Fatalf("PatchEntry current SL restore: %v", err)
+	}
+	assertDecPtrEqual(t, "initial_sl still", updated.InitialSL, "105")
+	assertDecPtrEqual(t, "current_sl restored", updated.CurrentSL, "95")
+	if len(warnings) != 0 {
+		t.Fatalf("warnings after restoring current SL = %v, want none", warnings)
 	}
 }
 
@@ -859,7 +933,7 @@ func TestPatchEntryInitialCorrectionRules(t *testing.T) {
 	assertDecPtrEqual(t, "initial_sl", updated.InitialSL, "92")
 	assertDecPtrEqual(t, "current_sl moved", updated.CurrentSL, "92")
 
-	rows := h.store.historyRows(e.ID)
+	rows := h.store.HistoryRows(e.ID)
 	if len(rows) != 2 {
 		t.Fatalf("history rows = %d, want 2 (initial + current)", len(rows))
 	}
@@ -872,7 +946,7 @@ func TestPatchEntryInitialCorrectionRules(t *testing.T) {
 	}
 
 	// R recalculated (not PnL); inferred reason is not rewritten.
-	ex := h.store.exitByID(exits[0].ID)
+	ex := h.store.ExitByID(exits[0].ID)
 	assertDecEqual(t, "exit pnl unchanged", ex.RealizedPnL, "50")
 	assertDecPtrEqual(t, "exit r recalculated", ex.RealizedR, "1.25")
 	if ex.Reason != core.ExitReasonTP || ex.ReasonSource != core.ReasonSourceInferred {
@@ -905,8 +979,8 @@ func TestPatchEntryInitialCorrectionRules(t *testing.T) {
 	if _, _, err := h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{StopLoss: Some(mustDecPtr(t, "94"))}, core.ActorUI); err != nil {
 		t.Fatalf("PatchEntry current SL: %v", err)
 	}
-	if h.store.historyCount(e.ID) != 3 {
-		t.Fatalf("history count = %d, want 3", h.store.historyCount(e.ID))
+	if h.store.HistoryCount(e.ID) != 3 {
+		t.Fatalf("history count = %d, want 3", h.store.HistoryCount(e.ID))
 	}
 	h.reset(tr.ID)
 	updated, _, err = h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{InitialSL: Some(mustDecPtr(t, "96"))}, core.ActorUI)
@@ -915,7 +989,7 @@ func TestPatchEntryInitialCorrectionRules(t *testing.T) {
 	}
 	assertDecPtrEqual(t, "initial_sl 2", updated.InitialSL, "96")
 	assertDecPtrEqual(t, "current_sl left alone", updated.CurrentSL, "94")
-	rows = h.store.historyRows(e.ID)
+	rows = h.store.HistoryRows(e.ID)
 	if len(rows) != 4 {
 		t.Fatalf("history rows = %d, want 4", len(rows))
 	}
@@ -926,7 +1000,7 @@ func TestPatchEntryInitialCorrectionRules(t *testing.T) {
 	assertDecPtrEqual(t, "last old", last.OldPrice, "92")
 	assertDecPtrEqual(t, "last new", last.NewPrice, "96")
 
-	ex = h.store.exitByID(exits[0].ID)
+	ex = h.store.ExitByID(exits[0].ID)
 	assertDecEqual(t, "exit pnl still 50", ex.RealizedPnL, "50")
 	assertDecPtrEqual(t, "exit r with sl 96", ex.RealizedR, "2.5")
 	if ex.Reason != core.ExitReasonTP || ex.ReasonSource != core.ReasonSourceInferred {
@@ -947,8 +1021,8 @@ func TestPatchEntryInitialCorrectionRules(t *testing.T) {
 		t.Fatalf("PatchEntry InitialSL repeat: %v", err)
 	}
 	assertDecPtrEqual(t, "initial_sl repeat", updated.InitialSL, "96")
-	if h.store.historyCount(e.ID) != 4 {
-		t.Fatalf("history count after repeat = %d, want 4", h.store.historyCount(e.ID))
+	if h.store.HistoryCount(e.ID) != 4 {
+		t.Fatalf("history count after repeat = %d, want 4", h.store.HistoryCount(e.ID))
 	}
 	if len(h.audits(EntityEntry)) != 0 || len(h.audits(EntityExit)) != 0 {
 		t.Fatal("idempotent initial retry wrote audit")
@@ -978,10 +1052,10 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 	if len(exits) != 1 || len(exits2) != 1 {
 		t.Fatal("unexpected setup allocations")
 	}
-	assertDecEqual(t, "setup exit1 pnl", h.store.exitByID(exits[0].ID).RealizedPnL, "29.4")
-	assertDecEqual(t, "setup exit2 pnl", h.store.exitByID(exits2[0].ID).RealizedPnL, "14.4")
-	assertDecPtrEqual(t, "setup exit1 r", h.store.exitByID(exits[0].ID).RealizedR, "0.98")
-	assertDecPtrEqual(t, "setup exit2 r", h.store.exitByID(exits2[0].ID).RealizedR, "0.48")
+	assertDecEqual(t, "setup exit1 pnl", h.store.ExitByID(exits[0].ID).RealizedPnL, "29.4")
+	assertDecEqual(t, "setup exit2 pnl", h.store.ExitByID(exits2[0].ID).RealizedPnL, "14.4")
+	assertDecPtrEqual(t, "setup exit1 r", h.store.ExitByID(exits[0].ID).RealizedR, "0.98")
+	assertDecPtrEqual(t, "setup exit2 r", h.store.ExitByID(exits2[0].ID).RealizedR, "0.48")
 	h.reset(tr.ID)
 
 	// Quantity correction 10 -> 8 reallocates entry commission across exits.
@@ -994,8 +1068,8 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 	if updated.Status != core.EntryStatusPartiallyClosed {
 		t.Fatalf("status = %s", updated.Status)
 	}
-	ex1 := h.store.exitByID(exits[0].ID)
-	ex2 := h.store.exitByID(exits2[0].ID)
+	ex1 := h.store.ExitByID(exits[0].ID)
+	ex2 := h.store.ExitByID(exits2[0].ID)
 	assertDecEqual(t, "exit1 pnl", ex1.RealizedPnL, "29.25")
 	assertDecPtrEqual(t, "exit1 r", ex1.RealizedR, "0.975")
 	assertDecEqual(t, "exit2 pnl", ex2.RealizedPnL, "14.25")
@@ -1052,8 +1126,8 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 	if updated.Side != core.SideShort {
 		t.Fatalf("side = %s", updated.Side)
 	}
-	ex1 = h.store.exitByID(exits[0].ID)
-	ex2 = h.store.exitByID(exits2[0].ID)
+	ex1 = h.store.ExitByID(exits[0].ID)
+	ex2 = h.store.ExitByID(exits2[0].ID)
 	assertDecEqual(t, "short exit1 pnl", ex1.RealizedPnL, "-30.75")
 	assertDecPtrEqual(t, "short exit1 r", ex1.RealizedR, "-1.025")
 	assertDecEqual(t, "short exit2 pnl", ex2.RealizedPnL, "-15.75")
@@ -1068,8 +1142,8 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 
 	// Quantity below closed quantity (6) -> 422 typed error, nothing persisted.
 	h.reset(tr.ID)
-	beforeEntry := h.store.entryByID(e.ID)
-	beforeExits := h.store.allExits()
+	beforeEntry := h.store.EntryByID(e.ID)
+	beforeExits := h.store.AllExits()
 	_, _, err = h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{Quantity: Some(mustDec(t, "5"))}, core.ActorUI)
 	var qErr *EntryQuantityBelowExitsError
 	if !errors.As(err, &qErr) {
@@ -1077,10 +1151,10 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 	}
 	assertDecEqual(t, "requested", qErr.Requested, "5")
 	assertDecEqual(t, "closed", qErr.Closed, "6")
-	if !h.store.entryByID(e.ID).Quantity.Equal(beforeEntry.Quantity) {
+	if !h.store.EntryByID(e.ID).Quantity.Equal(beforeEntry.Quantity) {
 		t.Fatal("entry quantity mutated on rejected patch")
 	}
-	if len(h.store.allExits()) != len(beforeExits) {
+	if len(h.store.AllExits()) != len(beforeExits) {
 		t.Fatal("exits mutated on rejected patch")
 	}
 	if len(h.audits(EntityEntry)) != 0 || len(h.audits(EntityExit)) != 0 {
@@ -1093,7 +1167,7 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 
 	// Notes/tags-only patch: audited, no recompute, no dirty, no exit changes.
 	h.reset(tr.ID)
-	beforeEx1 := h.store.exitByID(exits[0].ID)
+	beforeEx1 := h.store.ExitByID(exits[0].ID)
 	updated, _, err = h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{
 		Notes: Some(ptr("note")),
 		Tags:  Some([]string{"tag-a"}),
@@ -1114,7 +1188,7 @@ func TestPatchEntryEconomicCorrectionsReallocateCommissionAndDirty(t *testing.T)
 	if len(h.triggerCalls) != 0 {
 		t.Fatalf("notes-only patch triggered: %v", h.triggerCalls)
 	}
-	if !h.store.exitByID(exits[0].ID).RealizedPnL.Equal(beforeEx1.RealizedPnL) {
+	if !h.store.ExitByID(exits[0].ID).RealizedPnL.Equal(beforeEx1.RealizedPnL) {
 		t.Fatal("notes-only patch changed exit PnL")
 	}
 
@@ -1161,14 +1235,14 @@ func TestDeleteEntryBlockedWithExitsAllowedWithout(t *testing.T) {
 	if _, _, err := h.svc.PatchEntry(h.ctx, withoutExit.ID, EntryPatch{StopLoss: Some(mustDecPtr(t, "46"))}, core.ActorUI); err != nil {
 		t.Fatalf("PatchEntry history setup: %v", err)
 	}
-	if h.store.historyCount(withoutExit.ID) != 1 {
+	if h.store.HistoryCount(withoutExit.ID) != 1 {
 		t.Fatal("setup history missing")
 	}
 	h.reset(tr.ID)
 	if err := h.svc.DeleteEntry(h.ctx, withoutExit.ID, core.ActorUI); err != nil {
 		t.Fatalf("DeleteEntry: %v", err)
 	}
-	if got := h.store.entryByID(withoutExit.ID); got.DeletedAt == nil {
+	if got := h.store.EntryByID(withoutExit.ID); got.DeletedAt == nil {
 		t.Fatal("entry not soft-deleted")
 	}
 	if _, err := h.svc.GetEntry(h.ctx, withoutExit.ID); !errors.Is(err, ErrNotFound) {
@@ -1186,7 +1260,7 @@ func TestDeleteEntryBlockedWithExitsAllowedWithout(t *testing.T) {
 	if len(h.triggerCalls) != 1 {
 		t.Fatalf("trigger calls = %v", h.triggerCalls)
 	}
-	if h.store.historyCount(withoutExit.ID) != 1 {
+	if h.store.HistoryCount(withoutExit.ID) != 1 {
 		t.Fatal("SL/TP history was not kept after delete")
 	}
 	if _, err := h.svc.GetEntry(h.ctx, withoutExit.ID); !errors.Is(err, ErrNotFound) {
@@ -1258,8 +1332,8 @@ func TestCreateExitFIFOSpanningLotsAllocationAuditDirty(t *testing.T) {
 	}
 
 	// Entry states updated.
-	gotE1 := h.store.entryByID(e1.ID)
-	gotE2 := h.store.entryByID(e2.ID)
+	gotE1 := h.store.EntryByID(e1.ID)
+	gotE2 := h.store.EntryByID(e2.ID)
 	assertDecEqual(t, "e1 remaining", gotE1.RemainingQuantity, "0")
 	if gotE1.Status != core.EntryStatusClosed {
 		t.Fatalf("e1 status = %s, want CLOSED", gotE1.Status)
@@ -1424,10 +1498,10 @@ func TestCreateExitOverCloseRollsBackNothing(t *testing.T) {
 	if len(oc.Entries) != 1 || oc.Entries[0].ID != e.ID {
 		t.Fatalf("over-close entries = %+v", oc.Entries)
 	}
-	if h.store.activeExitCount() != 0 {
-		t.Fatalf("active exits after over-close = %d", h.store.activeExitCount())
+	if h.store.ActiveExitCount() != 0 {
+		t.Fatalf("active exits after over-close = %d", h.store.ActiveExitCount())
 	}
-	got := h.store.entryByID(e.ID)
+	got := h.store.EntryByID(e.ID)
 	assertDecEqual(t, "remaining unchanged", got.RemainingQuantity, "5")
 	if got.Status != core.EntryStatusOpen {
 		t.Fatalf("status = %s", got.Status)
@@ -1592,7 +1666,7 @@ func TestCreateExitReallocatesExistingExitOnRoundingRemainder(t *testing.T) {
 			EntryID:   e.ID,
 		})
 	}
-	beforeExits := h.store.allExits()
+	beforeExits := h.store.AllExits()
 	if len(beforeExits) != 2 {
 		t.Fatalf("setup exits = %d", len(beforeExits))
 	}
@@ -1608,8 +1682,8 @@ func TestCreateExitReallocatesExistingExitOnRoundingRemainder(t *testing.T) {
 	if err != nil || len(third) != 1 {
 		t.Fatalf("third exit: %v len=%d", err, len(third))
 	}
-	ex1 := h.store.exitByID(beforeExits[0].ID)
-	ex2 := h.store.exitByID(beforeExits[1].ID)
+	ex1 := h.store.ExitByID(beforeExits[0].ID)
+	ex2 := h.store.ExitByID(beforeExits[1].ID)
 	assertDecEqual(t, "q1 unchanged", ex1.RealizedPnL, "-0.333333")
 	assertDecEqual(t, "q2 reallocated", ex2.RealizedPnL, "-0.333333")
 	assertDecEqual(t, "third pnl", third[0].RealizedPnL, "-0.333334")
@@ -1669,10 +1743,10 @@ func TestPatchExitQuantityLimitReasonSourceReallocationAndDirty(t *testing.T) {
 	}
 	assertDecEqual(t, "requested", qErr.Requested, "8")
 	assertDecEqual(t, "available", qErr.Available, "7")
-	if !h.store.exitByID(ex1.ID).Quantity.Equal(mustDec(t, "4")) {
+	if !h.store.ExitByID(ex1.ID).Quantity.Equal(mustDec(t, "4")) {
 		t.Fatal("exit quantity mutated on rejected patch")
 	}
-	gotEntry := h.store.entryByID(e.ID)
+	gotEntry := h.store.EntryByID(e.ID)
 	assertDecEqual(t, "entry remaining unchanged", gotEntry.RemainingQuantity, "3")
 	if gotEntry.Status != core.EntryStatusPartiallyClosed {
 		t.Fatalf("entry status = %s", gotEntry.Status)
@@ -1693,12 +1767,12 @@ func TestPatchExitQuantityLimitReasonSourceReallocationAndDirty(t *testing.T) {
 	assertDecEqual(t, "ex1 qty", updated.Quantity, "7")
 	assertDecEqual(t, "ex1 pnl", updated.RealizedPnL, "69.3")
 	assertDecPtrEqual(t, "ex1 r", updated.RealizedR, "0.99")
-	gotEntry = h.store.entryByID(e.ID)
+	gotEntry = h.store.EntryByID(e.ID)
 	assertDecEqual(t, "entry remaining", gotEntry.RemainingQuantity, "0")
 	if gotEntry.Status != core.EntryStatusClosed {
 		t.Fatalf("entry status = %s, want CLOSED", gotEntry.Status)
 	}
-	ex2After := h.store.exitByID(ex2.ID)
+	ex2After := h.store.ExitByID(ex2.ID)
 	assertDecEqual(t, "ex2 pnl unchanged", ex2After.RealizedPnL, "14.7")
 	if got := countAuditsByAction(t, h.audits(EntityExit))[core.AuditActionUpdate]; got != 1 {
 		t.Fatalf("exit update audits = %d, want 1 (only target exit)", got)
@@ -1840,15 +1914,15 @@ func TestDeleteExitRestoresRemainingStatusAndAudits(t *testing.T) {
 	if err := h.svc.DeleteExit(h.ctx, ex2.ID, core.ActorUI); err != nil {
 		t.Fatalf("DeleteExit: %v", err)
 	}
-	if h.store.exitByID(ex2.ID).DeletedAt == nil {
+	if h.store.ExitByID(ex2.ID).DeletedAt == nil {
 		t.Fatal("exit not soft-deleted")
 	}
-	gotEntry := h.store.entryByID(e.ID)
+	gotEntry := h.store.EntryByID(e.ID)
 	assertDecEqual(t, "remaining restored", gotEntry.RemainingQuantity, "6")
 	if gotEntry.Status != core.EntryStatusPartiallyClosed {
 		t.Fatalf("status = %s, want PARTIALLY_CLOSED", gotEntry.Status)
 	}
-	if !h.store.exitByID(ex1.ID).RealizedPnL.Equal(mustDec(t, "39.6")) {
+	if !h.store.ExitByID(ex1.ID).RealizedPnL.Equal(mustDec(t, "39.6")) {
 		t.Fatal("remaining exit PnL changed unexpectedly")
 	}
 	exitAudits := h.audits(EntityExit)
@@ -1900,10 +1974,10 @@ func TestDeleteExitReallocatesOtherExitCommissionAndStatus(t *testing.T) {
 		})[0])
 	}
 	// Setup: q1 share 0.333333, q2 share 0.333333, q3 share 0.333334.
-	assertDecEqual(t, "q1 pnl", h.store.exitByID(created[0].ID).RealizedPnL, "-0.333333")
-	assertDecEqual(t, "q2 pnl", h.store.exitByID(created[1].ID).RealizedPnL, "-0.333333")
-	assertDecEqual(t, "q3 pnl", h.store.exitByID(created[2].ID).RealizedPnL, "-0.333334")
-	if got := h.store.entryByID(e.ID); got.Status != core.EntryStatusClosed {
+	assertDecEqual(t, "q1 pnl", h.store.ExitByID(created[0].ID).RealizedPnL, "-0.333333")
+	assertDecEqual(t, "q2 pnl", h.store.ExitByID(created[1].ID).RealizedPnL, "-0.333333")
+	assertDecEqual(t, "q3 pnl", h.store.ExitByID(created[2].ID).RealizedPnL, "-0.333334")
+	if got := h.store.EntryByID(e.ID); got.Status != core.EntryStatusClosed {
 		t.Fatalf("setup entry status = %s", got.Status)
 	}
 	h.reset(tr.ID)
@@ -1911,13 +1985,13 @@ func TestDeleteExitReallocatesOtherExitCommissionAndStatus(t *testing.T) {
 	if err := h.svc.DeleteExit(h.ctx, created[2].ID, core.ActorUI); err != nil {
 		t.Fatalf("DeleteExit last: %v", err)
 	}
-	gotEntry := h.store.entryByID(e.ID)
+	gotEntry := h.store.EntryByID(e.ID)
 	assertDecEqual(t, "remaining", gotEntry.RemainingQuantity, "1")
 	if gotEntry.Status != core.EntryStatusPartiallyClosed {
 		t.Fatalf("status = %s, want PARTIALLY_CLOSED", gotEntry.Status)
 	}
-	q1 := h.store.exitByID(created[0].ID)
-	q2 := h.store.exitByID(created[1].ID)
+	q1 := h.store.ExitByID(created[0].ID)
+	q2 := h.store.ExitByID(created[1].ID)
 	assertDecEqual(t, "q1 pnl unchanged", q1.RealizedPnL, "-0.333333")
 	assertDecEqual(t, "q2 pnl reallocated", q2.RealizedPnL, "-0.333334")
 
@@ -2208,7 +2282,7 @@ func TestPatchCashFlowValidationDirtyMinAudit(t *testing.T) {
 	h.reset(tr.ID)
 	_, err = h.svc.PatchCashFlow(h.ctx, cf.ID, CashFlowPatch{Type: Some(core.CashFlowDeposit)}, core.ActorUI)
 	requireValidationError(t, err, "amount")
-	after := h.store.cashFlows[cf.ID]
+	after := h.store.CashFlowByID(cf.ID)
 	if after.Type != core.CashFlowWithdrawal || !after.Amount.Equal(mustDec(t, "-100")) || !after.OccurredAt.Equal(t2) {
 		t.Fatalf("cash flow mutated on validation failure: %+v", after)
 	}
@@ -2319,7 +2393,7 @@ func TestDeleteCashFlowSoftDeleteAuditDirtyNotFound(t *testing.T) {
 	if err := h.svc.DeleteCashFlow(h.ctx, cf.ID, core.ActorUI); err != nil {
 		t.Fatalf("DeleteCashFlow: %v", err)
 	}
-	if h.store.cashFlows[cf.ID].DeletedAt == nil {
+	if h.store.CashFlowByID(cf.ID).DeletedAt == nil {
 		t.Fatal("cash flow not soft-deleted")
 	}
 	audits := h.audits(EntityCashFlow)
@@ -2456,7 +2530,7 @@ func TestListEntriesTrackersCashFlowsFilters(t *testing.T) {
 	if err != nil || len(listed) != 0 {
 		t.Fatalf("ListTrackers backtest = %+v err=%v", listed, err)
 	}
-	h.store.resetSetup(true, tr.ID)
+	h.store.ResetSetup(true, tr.ID)
 	beforeAudits := len(h.audits(EntityTracker))
 	if _, err := h.svc.PatchTracker(h.ctx, tr.ID, TrackerPatch{Archived: Some(true)}, core.ActorUI); err != nil {
 		t.Fatalf("no-op patch tracker: %v", err)
@@ -2477,7 +2551,7 @@ func TestTransactionRollbackMidTxLeavesNothing(t *testing.T) {
 
 	boom := errors.New("injected mid-tx failure")
 	auditCount := 0
-	h.store.afterOp = func(op string) error {
+	h.store.AfterOp = func(op string) error {
 		if op == "audit.insert" {
 			auditCount++
 			if auditCount == 2 {
@@ -2490,17 +2564,17 @@ func TestTransactionRollbackMidTxLeavesNothing(t *testing.T) {
 		ExitInput: core.ExitInput{Quantity: mustDec(t, "3"), Price: mustDec(t, "108"), ExecutedAt: tExit1},
 		Symbol:    "AAPL",
 	}, core.ActorUI)
-	h.store.afterOp = nil
+	h.store.AfterOp = nil
 	if !errors.Is(err, boom) {
 		t.Fatalf("CreateExit error = %v, want injected error", err)
 	}
 	// First exit insert + first audit happened before the failure; rollback
 	// must remove both allocations, both audit rows, dirty marker and entry changes.
-	if h.store.activeExitCount() != 0 {
-		t.Fatalf("active exits after rollback = %d, want 0", h.store.activeExitCount())
+	if h.store.ActiveExitCount() != 0 {
+		t.Fatalf("active exits after rollback = %d, want 0", h.store.ActiveExitCount())
 	}
 	for _, id := range []string{e1.ID, e2.ID} {
-		got := h.store.entryByID(id)
+		got := h.store.EntryByID(id)
 		assertDecEqual(t, "remaining unchanged", got.RemainingQuantity, "2")
 		if got.Status != core.EntryStatusOpen {
 			t.Fatalf("status = %s, want OPEN", got.Status)
@@ -2523,18 +2597,18 @@ func TestTransactionRollbackMidTxLeavesNothing(t *testing.T) {
 		t.Fatalf("setup cash flow: %v", err)
 	}
 	h.reset(tr.ID)
-	h.store.afterOp = func(op string) error {
+	h.store.AfterOp = func(op string) error {
 		if op == "tracker.set_dirty" {
 			return boom
 		}
 		return nil
 	}
 	err = h.svc.DeleteCashFlow(h.ctx, cf.ID, core.ActorUI)
-	h.store.afterOp = nil
+	h.store.AfterOp = nil
 	if !errors.Is(err, boom) {
 		t.Fatalf("DeleteCashFlow error = %v, want injected error", err)
 	}
-	if h.store.cashFlows[cf.ID].DeletedAt != nil {
+	if h.store.CashFlowByID(cf.ID).DeletedAt != nil {
 		t.Fatal("soft delete survived rollback")
 	}
 	if len(h.audits("")) != 0 {
@@ -2565,7 +2639,7 @@ func TestRecomputeHookPostCommitAndFailureDoesNotFailWrite(t *testing.T) {
 			return
 		}
 		hookedEntries = len(entries)
-		hookedDirty = h.store.dirtyFrom(trackerID)
+		hookedDirty = h.store.DirtyFrom(trackerID)
 	}
 
 	entryIn := baseEntryInput(t, "AAPL", core.SideLong, "10", "100", "90", "110", tEntry)
@@ -2604,7 +2678,7 @@ func TestRecomputeHookPostCommitAndFailureDoesNotFailWrite(t *testing.T) {
 	if len(h.triggerCalls) != 0 {
 		t.Fatalf("replay triggered: %v", h.triggerCalls)
 	}
-	h.store.resetSetup(false, tr.ID)
+	h.store.ResetSetup(false, tr.ID)
 	if _, _, err := h.svc.PatchEntry(h.ctx, e.ID, EntryPatch{Notes: Some(ptr("n"))}, core.ActorUI); err != nil {
 		t.Fatalf("notes patch: %v", err)
 	}
@@ -2629,7 +2703,7 @@ func TestEffectiveDateSeamDefaultAndInjected(t *testing.T) {
 	}
 
 	// Injected EffectiveDate seam controls every dirty marker.
-	f := newFakeStore(func() time.Time { return tImmediate })
+	f := memstore.New(func() time.Time { return tImmediate })
 	svc := NewLedgerService(f, Config{
 		Now:           func() time.Time { return tImmediate },
 		EffectiveDate: func(time.Time) core.Date { return "2030-01-02" },
@@ -2643,21 +2717,21 @@ func TestEffectiveDateSeamDefaultAndInjected(t *testing.T) {
 	if tr.ValuationDirtyFrom == nil || *tr.ValuationDirtyFrom != "2030-01-02" {
 		t.Fatalf("tracker dirty = %v, want 2030-01-02", tr.ValuationDirtyFrom)
 	}
-	f.resetSetup(true, tr.ID)
+	f.ResetSetup(true, tr.ID)
 	e, _, _, err := svc.CreateEntry(ctx, tr.ID, baseEntryInput(t, "AAPL", core.SideLong, "1", "100", "90", "110", tEntry), core.ActorAPI)
 	if err != nil {
 		t.Fatalf("create entry: %v", err)
 	}
-	if d := f.dirtyFrom(tr.ID); d == nil || *d != "2030-01-02" {
+	if d := f.DirtyFrom(tr.ID); d == nil || *d != "2030-01-02" {
 		t.Fatalf("entry dirty = %v, want 2030-01-02", d)
 	}
-	f.resetSetup(false, tr.ID)
+	f.ResetSetup(false, tr.ID)
 	if _, _, err := svc.CreateCashFlow(ctx, tr.ID, CreateCashFlowInput{
 		CashFlowInput: core.CashFlowInput{Type: core.CashFlowDeposit, Amount: mustDec(t, "10"), OccurredAt: tExit2},
 	}, core.ActorAPI); err != nil {
 		t.Fatalf("create cash flow: %v", err)
 	}
-	if d := f.dirtyFrom(tr.ID); d == nil || *d != "2030-01-02" {
+	if d := f.DirtyFrom(tr.ID); d == nil || *d != "2030-01-02" {
 		t.Fatalf("cash flow dirty = %v, want 2030-01-02", d)
 	}
 	_ = e
@@ -2748,7 +2822,7 @@ func TestPatchEntryPriceAndSymbolRecalculations(t *testing.T) {
 	if updated.Symbol != "MSFT" {
 		t.Fatalf("symbol = %q, want MSFT", updated.Symbol)
 	}
-	if !h.store.exitByID(ex.ID).RealizedPnL.Equal(mustDec(t, "30")) {
+	if !h.store.ExitByID(ex.ID).RealizedPnL.Equal(mustDec(t, "30")) {
 		t.Fatal("symbol edit changed exit PnL")
 	}
 	if len(h.audits(EntityEntry)) != 1 || len(h.audits(EntityExit)) != 0 {
@@ -2766,7 +2840,7 @@ func TestPatchEntryPriceAndSymbolRecalculations(t *testing.T) {
 		t.Fatalf("PatchEntry price: %v", err)
 	}
 	assertDecEqual(t, "entry price", updated.EntryPrice, "105")
-	changedEx := h.store.exitByID(ex.ID)
+	changedEx := h.store.ExitByID(ex.ID)
 	assertDecEqual(t, "exit pnl", changedEx.RealizedPnL, "15")
 	assertDecPtrEqual(t, "exit r", changedEx.RealizedR, "0.333333333333")
 	if changedEx.Reason != core.ExitReasonTP || changedEx.ReasonSource != core.ReasonSourceInferred {
