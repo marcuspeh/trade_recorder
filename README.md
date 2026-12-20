@@ -43,10 +43,39 @@ go run ./app
 Common commands:
 
 ```bash
-make test    # go test ./...
+make test    # go test ./... (unit + integration; integration skips without a test DB)
 make lint    # go vet ./... + gofmt check
 make build   # build backend binary
 ```
+
+## Integration Tests (MySQL)
+
+Integration tests in `backend/tests/` (names starting with `TestIntegration`)
+run against a real MySQL 8 database for migrations, schema constraints, and
+full HTTP acceptance/concurrency scenarios. They skip cleanly when no test
+database is reachable, so `make test` still passes without Docker/MySQL.
+
+A dedicated test database is provided on port 3307 (never point it at real
+data — the tests truncate ledger tables between runs):
+
+```bash
+docker compose -f backend/docker-compose.test.yml up -d --wait
+cd backend && TEST_MYSQL_DSN='trade_tracker:trade_tracker_password@tcp(127.0.0.1:3307)/trade_tracker_test?parseTime=true&loc=UTC&charset=utf8mb4&time_zone=%27%2B00%3A00%27' \
+  go test -count=1 -run Integration -v ./tests/
+docker compose -f backend/docker-compose.test.yml down -v
+```
+
+Or use the wrapper target, which starts the database, runs the integration
+tests, and tears it down:
+
+```bash
+make test-integration
+```
+
+`TEST_MYSQL_DSN` defaults to that same compose DSN. Any DSN you set must
+include the database name; the harness rebuilds the connection through
+`config.Settings.DSN()`, which pins `parseTime=true`, `loc=UTC`,
+`charset=utf8mb4` and `time_zone='+00:00'`.
 
 ## Configuration
 
