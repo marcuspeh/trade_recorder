@@ -103,3 +103,91 @@ func TestIdempotencyStore(t *testing.T) {
 		})
 	}
 }
+
+func TestIdempotencyReserve(t *testing.T) {
+	db, mock := newMock(t)
+	expectedSQL := "INSERT INTO idempotency_keys (`key`, method, path, request_hash, status_code, response_body, created_at) " +
+		"VALUES (?, ?, ?, ?, 0, NULL, ?)"
+	hash := strings.Repeat("a", 64)
+	created := utc(2026, 12, 20, 12, 0, 0, 123)
+	mock.ExpectExec(quote(expectedSQL)).WithArgs(
+		"idem_1", "POST", "/api/v1/entries", hash, created,
+	).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	err := NewIdempotencyRepo(db).Reserve(context.Background(), models.IdempotencyKey{
+		Key:         "idem_1",
+		Method:      "POST",
+		Path:        "/api/v1/entries",
+		RequestHash: hash,
+		CreatedAt:   created,
+	})
+	if err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+}
+
+func TestIdempotencyComplete(t *testing.T) {
+	tests := []struct {
+		name        string
+		body        json.RawMessage
+		wantBodyArg any
+	}{
+		{"json body", json.RawMessage(`{"id":"ent_1"}`), `{"id":"ent_1"}`},
+		{"nil body", nil, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newMock(t)
+			expectedSQL := "UPDATE idempotency_keys SET status_code = ?, response_body = ? " +
+				"WHERE `key` = ? AND status_code = 0 AND created_at = ?"
+			created := utc(2026, 12, 20, 12, 0, 0, 123)
+			mock.ExpectExec(quote(expectedSQL)).WithArgs(
+				201, tc.wantBodyArg, "idem_1", created,
+			).WillReturnResult(sqlmock.NewResult(0, 1))
+
+			err := NewIdempotencyRepo(db).Complete(context.Background(), "idem_1", created, 201, tc.body)
+			if err != nil {
+				t.Fatalf("Complete: %v", err)
+			}
+		})
+	}
+}
+
+func TestIdempotencyRelease(t *testing.T) {
+	db, mock := newMock(t)
+	expectedSQL := "DELETE FROM idempotency_keys WHERE `key` = ? AND status_code = 0 AND created_at = ?"
+	created := utc(2026, 12, 20, 12, 0, 0, 123)
+	mock.ExpectExec(quote(expectedSQL)).WithArgs("idem_1", created).WillReturnResult(sqlmock.NewResult(0, 1))
+
+	if err := NewIdempotencyRepo(db).Release(context.Background(), "idem_1", created); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+}
+
+func TestIdempotencyReleaseStale(t *testing.T) {
+	tests := []struct {
+		name        string
+		rows        int64
+		wantDeleted bool
+	}{
+		{"deleted stale row", 1, true},
+		{"no matching row", 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock := newMock(t)
+			expectedSQL := "DELETE FROM idempotency_keys WHERE `key` = ? AND status_code = 0 AND created_at <= ?"
+			cutoff := utc(2026, 12, 20, 12, 0, 0, 123)
+			mock.ExpectExec(quote(expectedSQL)).WithArgs("idem_1", cutoff).
+				WillReturnResult(sqlmock.NewResult(0, tc.rows))
+
+			deleted, err := NewIdempotencyRepo(db).ReleaseStale(context.Background(), "idem_1", cutoff)
+			if err != nil {
+				t.Fatalf("ReleaseStale: %v", err)
+			}
+			if deleted != tc.wantDeleted {
+				t.Errorf("deleted = %v, want %v", deleted, tc.wantDeleted)
+			}
+		})
+	}
+}

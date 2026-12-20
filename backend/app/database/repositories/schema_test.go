@@ -116,6 +116,7 @@ func TestStaticSQLInsertAndUpdateColumnsMatchSchema(t *testing.T) {
 		"insertCashFlowSQL":     insertCashFlowSQL,
 		"insertAuditSQL":        insertAuditSQL,
 		"insertIdempotencySQL":  insertIdempotencySQL,
+		"reserveIdempotencySQL": reserveIdempotencySQL,
 	}
 	insertRE := regexp.MustCompile(`(?s)^INSERT INTO (\w+) \(([^)]*)\) VALUES`)
 	for name, sqlText := range inserts {
@@ -138,6 +139,7 @@ func TestStaticSQLInsertAndUpdateColumnsMatchSchema(t *testing.T) {
 		"softDeleteExitSQL":       softDeleteExitSQL,
 		"updateCashFlowSQL":       updateCashFlowSQL,
 		"softDeleteCashFlowSQL":   softDeleteCashFlowSQL,
+		"completeIdempotencySQL":  completeIdempotencySQL,
 	}
 	updateRE := regexp.MustCompile(`(?s)^UPDATE (\w+) SET (.*?) WHERE`)
 	for name, sqlText := range updates {
@@ -244,4 +246,31 @@ func splitTopLevelCommas(s string) []string {
 	}
 	out = append(out, s[start:])
 	return out
+}
+
+func TestStaticSQLDeleteWhereColumnsMatchSchema(t *testing.T) {
+	schema := loadSchemaColumns(t)
+
+	deletes := map[string]string{
+		"releaseIdempotencySQL":      releaseIdempotencySQL,
+		"releaseStaleIdempotencySQL": releaseStaleIdempotencySQL,
+	}
+	prefix := "DELETE FROM idempotency_keys WHERE "
+	colRE := regexp.MustCompile("`?([a-z_]+)`?\\s*(?:=|<=)")
+	for name, sqlText := range deletes {
+		if !strings.HasPrefix(sqlText, prefix) {
+			t.Errorf("%s: unexpected DELETE form: %s", name, sqlText)
+			continue
+		}
+		where := strings.TrimPrefix(sqlText, prefix)
+		var cols []string
+		for _, m := range colRE.FindAllStringSubmatch(where, -1) {
+			cols = append(cols, m[1])
+		}
+		if len(cols) == 0 {
+			t.Errorf("%s: could not parse WHERE columns: %s", name, sqlText)
+			continue
+		}
+		assertColumnsExist(t, schema, "idempotency_keys", name, cols)
+	}
 }
