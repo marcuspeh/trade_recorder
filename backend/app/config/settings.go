@@ -9,6 +9,8 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -17,20 +19,22 @@ import (
 )
 
 const (
-	defaultPort          = 8000
-	defaultMySQLHost     = "localhost"
-	defaultMySQLPort     = 3306
-	defaultMySQLUser     = "trade_tracker"
-	defaultMySQLPassword = "trade_tracker_password"
-	defaultMySQLDatabase = "trade_tracker"
-	defaultMarketDataURL = "http://localhost:3556"
-	defaultValuationTime = "16:30"
-	defaultRetryInterval = 15 * time.Minute
-	defaultLogBrokers    = "logging-kafka:9092"
-	defaultLogTopic      = "logs"
-	defaultLogProject    = "trade-tracker"
-	defaultLogLevel      = "INFO"
-	defaultLogDisabled   = false
+	defaultPort             = 8000
+	defaultMySQLHost        = "localhost"
+	defaultMySQLPort        = 3306
+	defaultMySQLUser        = "trade_tracker"
+	defaultMySQLPassword    = "trade_tracker_password"
+	defaultMySQLDatabase    = "trade_tracker"
+	defaultMarketDataURL    = "http://localhost:3556"
+	defaultValuationTime    = "16:30"
+	defaultRetryInterval    = 15 * time.Minute
+	defaultLogBrokers       = "logging-kafka:9092"
+	defaultLogTopic         = "logs"
+	defaultLogProject       = "trade-tracker"
+	defaultLogAsyncCapacity = 4096
+	defaultLogFlushInterval = time.Second
+	defaultLogLevel         = "INFO"
+	defaultLogDisabled      = false
 )
 
 // Settings holds all runtime configuration for the service. Field names map
@@ -56,13 +60,18 @@ type Settings struct {
 	RetryInterval time.Duration
 
 	// Logging SDK settings (LOG_KAFKA_BROKERS, LOG_TOPIC, LOG_PROJECT,
-	// LOG_LEVEL, LOG_DISABLED). LogLevel is uppercase and one of DEBUG,
-	// INFO, WARN, ERROR ("WARNING" is normalised to "WARN").
-	LogKafkaBrokers string
-	LogTopic        string
-	LogProject      string
-	LogLevel        string
-	LogDisabled     bool
+	// LOG_ASYNC_CAPACITY, LOG_FLUSH_INTERVAL, LOG_LEVEL, LOG_DISABLED).
+	// LogAsyncCapacity is the async buffer size (0 sends synchronously).
+	// LogFlushInterval is parsed from float seconds (e.g. "1.0").
+	// LogLevel is uppercase and one of DEBUG, INFO, WARN, ERROR ("WARNING"
+	// is normalised to "WARN").
+	LogKafkaBrokers  string
+	LogTopic         string
+	LogProject       string
+	LogAsyncCapacity int
+	LogFlushInterval time.Duration
+	LogLevel         string
+	LogDisabled      bool
 }
 
 // Load reads settings from the process environment.
@@ -110,6 +119,15 @@ func LoadFrom(getenv func(string) string) (Settings, error) {
 	retryInterval, err := parseDuration("RETRY_INTERVAL", getenv("RETRY_INTERVAL"), defaultRetryInterval)
 	collect(err)
 
+	logKafkaBrokers, err := parseBroker("LOG_KAFKA_BROKERS", getenv("LOG_KAFKA_BROKERS"), defaultLogBrokers)
+	collect(err)
+
+	logAsyncCapacity, err := parseNonNegativeInt("LOG_ASYNC_CAPACITY", getenv("LOG_ASYNC_CAPACITY"), defaultLogAsyncCapacity)
+	collect(err)
+
+	logFlushInterval, err := parseSeconds("LOG_FLUSH_INTERVAL", getenv("LOG_FLUSH_INTERVAL"), defaultLogFlushInterval)
+	collect(err)
+
 	logLevel, err := parseLogLevel("LOG_LEVEL", getenv("LOG_LEVEL"), defaultLogLevel)
 	collect(err)
 
@@ -121,20 +139,22 @@ func LoadFrom(getenv func(string) string) (Settings, error) {
 	}
 
 	return Settings{
-		Port:            port,
-		MySQLHost:       mysqlHost,
-		MySQLPort:       mysqlPort,
-		MySQLUser:       mysqlUser,
-		MySQLPassword:   mysqlPassword,
-		MySQLDatabase:   mysqlDatabase,
-		MarketDataURL:   marketDataURL,
-		ValuationTime:   valuationTime,
-		RetryInterval:   retryInterval,
-		LogKafkaBrokers: envOr(getenv, "LOG_KAFKA_BROKERS", defaultLogBrokers),
-		LogTopic:        envOr(getenv, "LOG_TOPIC", defaultLogTopic),
-		LogProject:      envOr(getenv, "LOG_PROJECT", defaultLogProject),
-		LogLevel:        logLevel,
-		LogDisabled:     logDisabled,
+		Port:             port,
+		MySQLHost:        mysqlHost,
+		MySQLPort:        mysqlPort,
+		MySQLUser:        mysqlUser,
+		MySQLPassword:    mysqlPassword,
+		MySQLDatabase:    mysqlDatabase,
+		MarketDataURL:    marketDataURL,
+		ValuationTime:    valuationTime,
+		RetryInterval:    retryInterval,
+		LogKafkaBrokers:  logKafkaBrokers,
+		LogTopic:         envOr(getenv, "LOG_TOPIC", defaultLogTopic),
+		LogProject:       envOr(getenv, "LOG_PROJECT", defaultLogProject),
+		LogAsyncCapacity: logAsyncCapacity,
+		LogFlushInterval: logFlushInterval,
+		LogLevel:         logLevel,
+		LogDisabled:      logDisabled,
 	}, nil
 }
 
@@ -192,6 +212,68 @@ func parseDuration(name, raw string, def time.Duration) (time.Duration, error) {
 	}
 	if d <= 0 {
 		return 0, fmt.Errorf("%s: duration %q must be positive", name, raw)
+	}
+	return d, nil
+}
+
+// parseBroker validates a single Kafka bootstrap address (host:port). The
+// logging Go SDK passes the value as one host, so comma-separated broker lists
+// are rejected rather than silently treated as one host.
+func parseBroker(name, raw, def string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return def, nil
+	}
+	if strings.ContainsAny(v, ", \t") {
+		return "", fmt.Errorf("%s: invalid broker %q (want a single host:port; multiple brokers are not supported by the logging SDK)", name, raw)
+	}
+	host, portStr, err := net.SplitHostPort(v)
+	if err != nil || host == "" {
+		return "", fmt.Errorf("%s: invalid broker %q (want host:port)", name, raw)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("%s: invalid broker port in %q", name, raw)
+	}
+	return v, nil
+}
+
+func parseNonNegativeInt(name, raw string, def int) (int, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s: invalid integer %q", name, raw)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("%s: value %d must not be negative", name, n)
+	}
+	return n, nil
+}
+
+// parseSeconds parses a positive number of seconds (e.g. "1.0" or "0.5"),
+// matching config_store's LOG_FLUSH_INTERVAL env shape.
+func parseSeconds(name, raw string, def time.Duration) (time.Duration, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return def, nil
+	}
+	seconds, err := strconv.ParseFloat(v, 64)
+	if err != nil || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
+		return 0, fmt.Errorf("%s: invalid seconds %q (want a positive number, e.g. 1.0)", name, raw)
+	}
+	if seconds <= 0 {
+		return 0, fmt.Errorf("%s: seconds %q must be positive", name, raw)
+	}
+	nanos := seconds * float64(time.Second)
+	if nanos > float64(math.MaxInt64) {
+		return 0, fmt.Errorf("%s: seconds %q too large", name, raw)
+	}
+	d := time.Duration(nanos)
+	if d <= 0 {
+		return 0, fmt.Errorf("%s: seconds %q too small (below 1ns)", name, raw)
 	}
 	return d, nil
 }

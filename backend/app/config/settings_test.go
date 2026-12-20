@@ -17,20 +17,22 @@ func TestLoadDefaults(t *testing.T) {
 	}
 
 	want := Settings{
-		Port:            8000,
-		MySQLHost:       "localhost",
-		MySQLPort:       3306,
-		MySQLUser:       "trade_tracker",
-		MySQLPassword:   "trade_tracker_password",
-		MySQLDatabase:   "trade_tracker",
-		MarketDataURL:   "http://localhost:3556",
-		ValuationTime:   "16:30",
-		RetryInterval:   15 * time.Minute,
-		LogKafkaBrokers: "logging-kafka:9092",
-		LogTopic:        "logs",
-		LogProject:      "trade-tracker",
-		LogLevel:        "INFO",
-		LogDisabled:     false,
+		Port:             8000,
+		MySQLHost:        "localhost",
+		MySQLPort:        3306,
+		MySQLUser:        "trade_tracker",
+		MySQLPassword:    "trade_tracker_password",
+		MySQLDatabase:    "trade_tracker",
+		MarketDataURL:    "http://localhost:3556",
+		ValuationTime:    "16:30",
+		RetryInterval:    15 * time.Minute,
+		LogKafkaBrokers:  "logging-kafka:9092",
+		LogTopic:         "logs",
+		LogProject:       "trade-tracker",
+		LogAsyncCapacity: 4096,
+		LogFlushInterval: time.Second,
+		LogLevel:         "INFO",
+		LogDisabled:      false,
 	}
 	if got != want {
 		t.Errorf("defaults mismatch:\n got: %+v\nwant: %+v", got, want)
@@ -48,9 +50,11 @@ func TestLoadOverrides(t *testing.T) {
 		"MARKETDATA_URL":     "http://market-data-service:3556",
 		"VALUATION_TIME":     "16:45",
 		"RETRY_INTERVAL":     "5m30s",
-		"LOG_KAFKA_BROKERS":  "kafka1:9092,kafka2:9092",
+		"LOG_KAFKA_BROKERS":  "kafka:9092",
 		"LOG_TOPIC":          "custom-logs",
 		"LOG_PROJECT":        "custom-project",
+		"LOG_ASYNC_CAPACITY": "1024",
+		"LOG_FLUSH_INTERVAL": "0.5",
 		"LOG_LEVEL":          "debug",
 		"LOG_DISABLED":       "1",
 	}
@@ -61,20 +65,22 @@ func TestLoadOverrides(t *testing.T) {
 	}
 
 	want := Settings{
-		Port:            9001,
-		MySQLHost:       "mysql",
-		MySQLPort:       3307,
-		MySQLUser:       "custom_user",
-		MySQLPassword:   "p@ss:w/ord",
-		MySQLDatabase:   "custom_db",
-		MarketDataURL:   "http://market-data-service:3556",
-		ValuationTime:   "16:45",
-		RetryInterval:   5*time.Minute + 30*time.Second,
-		LogKafkaBrokers: "kafka1:9092,kafka2:9092",
-		LogTopic:        "custom-logs",
-		LogProject:      "custom-project",
-		LogLevel:        "DEBUG",
-		LogDisabled:     true,
+		Port:             9001,
+		MySQLHost:        "mysql",
+		MySQLPort:        3307,
+		MySQLUser:        "custom_user",
+		MySQLPassword:    "p@ss:w/ord",
+		MySQLDatabase:    "custom_db",
+		MarketDataURL:    "http://market-data-service:3556",
+		ValuationTime:    "16:45",
+		RetryInterval:    5*time.Minute + 30*time.Second,
+		LogKafkaBrokers:  "kafka:9092",
+		LogTopic:         "custom-logs",
+		LogProject:       "custom-project",
+		LogAsyncCapacity: 1024,
+		LogFlushInterval: 500 * time.Millisecond,
+		LogLevel:         "DEBUG",
+		LogDisabled:      true,
 	}
 	if got != want {
 		t.Errorf("overrides mismatch:\n got: %+v\nwant: %+v", got, want)
@@ -116,6 +122,8 @@ func TestLoadEmptyValuesUseDefaults(t *testing.T) {
 		"TRADE_TRACKER_PORT": "",
 		"MYSQL_PORT":         "",
 		"RETRY_INTERVAL":     "   ",
+		"LOG_ASYNC_CAPACITY": "  ",
+		"LOG_FLUSH_INTERVAL": "",
 		"LOG_LEVEL":          " ",
 		"LOG_DISABLED":       "",
 	}
@@ -124,9 +132,21 @@ func TestLoadEmptyValuesUseDefaults(t *testing.T) {
 		t.Fatalf("LoadFrom returned error: %v", err)
 	}
 	if got.Port != defaultPort || got.MySQLPort != defaultMySQLPort ||
-		got.RetryInterval != defaultRetryInterval || got.LogLevel != defaultLogLevel ||
-		got.LogDisabled != defaultLogDisabled {
+		got.RetryInterval != defaultRetryInterval ||
+		got.LogAsyncCapacity != defaultLogAsyncCapacity ||
+		got.LogFlushInterval != defaultLogFlushInterval ||
+		got.LogLevel != defaultLogLevel || got.LogDisabled != defaultLogDisabled {
 		t.Errorf("empty env vars did not fall back to defaults: %+v", got)
+	}
+}
+
+func TestLoadLogAsyncCapacityAllowsZero(t *testing.T) {
+	got, err := LoadFrom(envMap(map[string]string{"LOG_ASYNC_CAPACITY": "0"}))
+	if err != nil {
+		t.Fatalf("LoadFrom returned error: %v", err)
+	}
+	if got.LogAsyncCapacity != 0 {
+		t.Errorf("LogAsyncCapacity = %d, want 0", got.LogAsyncCapacity)
 	}
 }
 
@@ -152,6 +172,18 @@ func TestLoadInvalidValues(t *testing.T) {
 		{name: "bad retry interval", env: map[string]string{"RETRY_INTERVAL": "fifteen"}, wantKey: "RETRY_INTERVAL"},
 		{name: "zero retry interval", env: map[string]string{"RETRY_INTERVAL": "0s"}, wantKey: "RETRY_INTERVAL"},
 		{name: "negative retry interval", env: map[string]string{"RETRY_INTERVAL": "-5m"}, wantKey: "RETRY_INTERVAL"},
+		{name: "multiple log kafka brokers", env: map[string]string{"LOG_KAFKA_BROKERS": "kafka1:9092,kafka2:9092"}, wantKey: "LOG_KAFKA_BROKERS"},
+		{name: "log kafka broker missing port", env: map[string]string{"LOG_KAFKA_BROKERS": "kafka1"}, wantKey: "LOG_KAFKA_BROKERS"},
+		{name: "log kafka broker missing host", env: map[string]string{"LOG_KAFKA_BROKERS": ":9092"}, wantKey: "LOG_KAFKA_BROKERS"},
+		{name: "log kafka broker bad port", env: map[string]string{"LOG_KAFKA_BROKERS": "kafka:99999"}, wantKey: "LOG_KAFKA_BROKERS"},
+		{name: "non-numeric log async capacity", env: map[string]string{"LOG_ASYNC_CAPACITY": "lots"}, wantKey: "LOG_ASYNC_CAPACITY"},
+		{name: "negative log async capacity", env: map[string]string{"LOG_ASYNC_CAPACITY": "-1"}, wantKey: "LOG_ASYNC_CAPACITY"},
+		{name: "bad log flush interval", env: map[string]string{"LOG_FLUSH_INTERVAL": "fast"}, wantKey: "LOG_FLUSH_INTERVAL"},
+		{name: "duration syntax log flush interval", env: map[string]string{"LOG_FLUSH_INTERVAL": "1s"}, wantKey: "LOG_FLUSH_INTERVAL"},
+		{name: "zero log flush interval", env: map[string]string{"LOG_FLUSH_INTERVAL": "0"}, wantKey: "LOG_FLUSH_INTERVAL"},
+		{name: "negative log flush interval", env: map[string]string{"LOG_FLUSH_INTERVAL": "-0.5"}, wantKey: "LOG_FLUSH_INTERVAL"},
+		{name: "nan log flush interval", env: map[string]string{"LOG_FLUSH_INTERVAL": "NaN"}, wantKey: "LOG_FLUSH_INTERVAL"},
+		{name: "inf log flush interval", env: map[string]string{"LOG_FLUSH_INTERVAL": "Inf"}, wantKey: "LOG_FLUSH_INTERVAL"},
 		{name: "bad log level", env: map[string]string{"LOG_LEVEL": "TRACE"}, wantKey: "LOG_LEVEL"},
 		{name: "bad log disabled", env: map[string]string{"LOG_DISABLED": "maybe"}, wantKey: "LOG_DISABLED"},
 	}
