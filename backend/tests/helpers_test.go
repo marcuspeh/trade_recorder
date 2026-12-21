@@ -367,6 +367,14 @@ func withLastSession(p api.LastSessionProvider) testEnvOption {
 
 func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 	t.Helper()
+	return newTestEnvWithLedger(t, nil, opts...)
+}
+
+// newTestEnvWithLedger builds a testEnv, allowing the caller to customize the
+// LedgerService Config (for example to inject a ValuationTrigger) after the
+// defaults are applied.
+func newTestEnvWithLedger(t *testing.T, configure func(*services.Config), opts ...testEnvOption) *testEnv {
+	t.Helper()
 	env := &testEnv{
 		t:      t,
 		now:    tNow,
@@ -375,10 +383,14 @@ func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 		idem:   newMemIdemStore(),
 	}
 	env.store = memstore.New(func() time.Time { return env.now })
-	env.svc = services.NewLedgerService(env.store, services.Config{
+	ledgerCfg := services.Config{
 		Now:    func() time.Time { return env.now },
 		Logger: discardLogger(),
-	})
+	}
+	if configure != nil {
+		configure(&ledgerCfg)
+	}
+	env.svc = services.NewLedgerService(env.store, ledgerCfg)
 	env.marks = newFakeMarks()
 	env.calendar = newTestCalendar()
 	env.analytics = services.NewAnalyticsService(&testAnalyticsStore{

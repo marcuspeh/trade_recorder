@@ -26,6 +26,7 @@ type LedgerService struct {
 	store         Store
 	now           func() time.Time
 	effectiveDate EffectiveDateFunc
+	calendar      *CachedEffectiveDate
 	trigger       ValuationTrigger
 	logger        *slog.Logger
 	newIDFunc     func(now time.Time) (string, error)
@@ -35,9 +36,15 @@ type LedgerService struct {
 // Config configures LedgerService. Zero values select production defaults:
 // time.Now, DefaultEffectiveDate (NY calendar date), no recompute trigger,
 // slog.Default, and monotonic ULID ids from crypto/rand.
+//
+// Calendar, when non-nil and EffectiveDate is nil, enables the design §6.1
+// calendar-aware effective trade date using the shared market-data cache
+// (clients.CachedSource in production). EffectiveDate is the simple injected
+// function seam (tests/legacy) and takes precedence when both are set.
 type Config struct {
 	Now           func() time.Time
 	EffectiveDate EffectiveDateFunc
+	Calendar      EffectiveDateSource
 	Trigger       ValuationTrigger
 	Logger        *slog.Logger
 	NewID         func(now time.Time) (string, error)
@@ -59,11 +66,15 @@ func NewLedgerService(store Store, cfg Config) *LedgerService {
 	if s.now == nil {
 		s.now = time.Now
 	}
-	if s.effectiveDate == nil {
-		s.effectiveDate = DefaultEffectiveDate
-	}
 	if s.logger == nil {
 		s.logger = slog.Default()
+	}
+	if s.effectiveDate == nil {
+		if cfg.Calendar != nil {
+			s.calendar = NewCachedEffectiveDate(cfg.Calendar, s.logger)
+		} else {
+			s.effectiveDate = DefaultEffectiveDate
+		}
 	}
 	return s
 }
@@ -72,8 +83,21 @@ func (s *LedgerService) currentTime() time.Time {
 	return normalizeTime(s.now())
 }
 
-func (s *LedgerService) effective(ts time.Time) core.Date {
-	return s.effectiveDate(ts)
+// effectiveDates returns the EffectiveDateFunc for one mutation. When a
+// calendar source is configured it pre-fetches the sessions needed to resolve
+// timestamps (outside any tracker row lock) and returns a pure in-memory
+// resolver; otherwise it returns the injected EffectiveDateFunc or default.
+//
+// Callers pass every timestamp the mutation can stamp dirty from, including
+// old timestamps pre-read before WithTrackerTx and any new patch timestamps.
+// If a concurrent mutation changes a row's timestamp between that pre-read and
+// the lock, the un-prefetched timestamp falls back to the New York calendar
+// date with a warning and the write still succeeds.
+func (s *LedgerService) effectiveDates(ctx context.Context, timestamps ...time.Time) EffectiveDateFunc {
+	if s.calendar != nil {
+		return s.calendar.Prefetch(ctx, timestamps...)
+	}
+	return s.effectiveDate
 }
 
 func (s *LedgerService) newID(now time.Time) (string, error) {
@@ -300,6 +324,24 @@ func (s *LedgerService) UpsertTracker(ctx context.Context, key string, in Tracke
 		return nil, false, err
 	}
 
+	// Pre-fetch the calendar sessions needed for the new range boundaries and
+	// (best effort) the existing tracker's boundaries before opening the write
+	// transaction, so no calendar I/O happens inside it.
+	var prefetch []time.Time
+	if s.calendar != nil {
+		prefetch = append(prefetch, in.StartedAt)
+		if in.EndedAt != nil {
+			prefetch = append(prefetch, *in.EndedAt)
+		}
+		if existing, getErr := s.store.GetTrackerByKey(ctx, key); getErr == nil {
+			prefetch = append(prefetch, existing.StartedAt)
+			if existing.EndedAt != nil {
+				prefetch = append(prefetch, *existing.EndedAt)
+			}
+		}
+	}
+	eff := s.effectiveDates(ctx, prefetch...)
+
 	var result *core.Tracker
 	var created, dirty bool
 	err = s.store.WithTx(ctx, func(tx Tx) error {
@@ -339,12 +381,12 @@ func (s *LedgerService) UpsertTracker(ctx context.Context, key string, in Tracke
 				return err
 			}
 			if rangeChanged {
-				dates := []core.Date{s.effective(existing.StartedAt), s.effective(in.StartedAt)}
+				dates := []core.Date{eff(existing.StartedAt), eff(in.StartedAt)}
 				if existing.EndedAt != nil {
-					dates = append(dates, s.effective(*existing.EndedAt))
+					dates = append(dates, eff(*existing.EndedAt))
 				}
 				if in.EndedAt != nil {
-					dates = append(dates, s.effective(*in.EndedAt))
+					dates = append(dates, eff(*in.EndedAt))
 				}
 				d := minDate(dates...)
 				if err := tx.SetDirtyFrom(ctx, stored.ID, d); err != nil {
@@ -390,7 +432,7 @@ func (s *LedgerService) UpsertTracker(ctx context.Context, key string, in Tracke
 		if err := s.insertAudit(ctx, tx, now, stored.ID, EntityTracker, stored.ID, core.AuditActionCreate, nil, a, actor); err != nil {
 			return err
 		}
-		d := s.effective(stored.StartedAt)
+		d := eff(stored.StartedAt)
 		if err := tx.SetDirtyFrom(ctx, stored.ID, d); err != nil {
 			return err
 		}
@@ -569,6 +611,7 @@ func (s *LedgerService) CreateEntry(ctx context.Context, trackerID string, in Cr
 	orderRef := normalizeOptionalTrimmed(in.OrderRef)
 	notes := cloneStringPtr(in.Notes)
 	tags := normalizeTags(in.Tags)
+	eff := s.effectiveDates(ctx, validated.ExecutedAt)
 
 	var result *core.Entry
 	var created, dirty bool
@@ -636,7 +679,7 @@ func (s *LedgerService) CreateEntry(ctx context.Context, trackerID string, in Cr
 		if err := s.insertAudit(ctx, tx, now, trackerID, EntityEntry, id, core.AuditActionCreate, nil, after, actor); err != nil {
 			return err
 		}
-		if err := tx.SetDirtyFrom(ctx, trackerID, s.effective(stored.EntryTime)); err != nil {
+		if err := tx.SetDirtyFrom(ctx, trackerID, eff(stored.EntryTime)); err != nil {
 			return err
 		}
 		result = stored
@@ -703,6 +746,11 @@ func (s *LedgerService) PatchEntry(ctx context.Context, id string, patch EntryPa
 		return nil, nil, wrapNotFound(err, "entry", id)
 	}
 	trackerID := current.TrackerID
+	prefetch := []time.Time{current.EntryTime}
+	if patch.ExecutedAt.Set {
+		prefetch = append(prefetch, patch.ExecutedAt.Value)
+	}
+	eff := s.effectiveDates(ctx, prefetch...)
 
 	var result *core.Entry
 	var dirty bool
@@ -922,7 +970,7 @@ func (s *LedgerService) PatchEntry(ctx context.Context, id string, patch EntryPa
 		}
 
 		if initialChanged || economicChanged {
-			d := minDate(s.effective(before.EntryTime), s.effective(updated.EntryTime))
+			d := minDate(eff(before.EntryTime), eff(updated.EntryTime))
 			if err := tx.SetDirtyFrom(ctx, trackerID, d); err != nil {
 				return err
 			}
@@ -954,6 +1002,7 @@ func (s *LedgerService) DeleteEntry(ctx context.Context, id string, actor core.A
 		return wrapNotFound(err, "entry", id)
 	}
 	trackerID := current.TrackerID
+	eff := s.effectiveDates(ctx, current.EntryTime)
 
 	var dirty bool
 	err = s.store.WithTrackerTx(ctx, trackerID, func(tx Tx, tracker *core.Tracker) error {
@@ -978,7 +1027,7 @@ func (s *LedgerService) DeleteEntry(ctx context.Context, id string, actor core.A
 		if err := s.insertAudit(ctx, tx, now, trackerID, EntityEntry, entry.ID, core.AuditActionDelete, before, nil, actor); err != nil {
 			return err
 		}
-		if err := tx.SetDirtyFrom(ctx, trackerID, s.effective(entry.EntryTime)); err != nil {
+		if err := tx.SetDirtyFrom(ctx, trackerID, eff(entry.EntryTime)); err != nil {
 			return err
 		}
 		dirty = true
@@ -1054,6 +1103,7 @@ func (s *LedgerService) CreateExit(ctx context.Context, trackerID string, in Cre
 		Commission: validated.Commission,
 		Reason:     validated.Reason,
 	}
+	eff := s.effectiveDates(ctx, validated.ExecutedAt)
 
 	var result []core.Exit
 	var created, dirty bool
@@ -1251,7 +1301,7 @@ func (s *LedgerService) CreateExit(ctx context.Context, trackerID string, in Cre
 
 		dates := make([]core.Date, len(allocations))
 		for i := range allocations {
-			dates[i] = s.effective(allocations[i].ExitTime)
+			dates[i] = eff(allocations[i].ExitTime)
 		}
 		if err := tx.SetDirtyFrom(ctx, trackerID, minDate(dates...)); err != nil {
 			return err
@@ -1276,9 +1326,12 @@ func (s *LedgerService) CreateExit(ctx context.Context, trackerID string, in Cre
 // entry.quantity (otherwise *ExitQuantityExceedsEntryError → 422).
 //
 // Price/quantity/commission/executed_at changes reallocate the entry commission
-// across all active exits and recalculate PnL/R, update entry remaining/status
-// when quantity changed, and set dirty from min(old, new effective date).
-// Every persisted row change is audited in the same transaction.
+// across all active exits and recalculate PnL/R and update entry
+// remaining/status when quantity changed. ANY persisted change — including
+// reason-only and notes-only edits — sets dirty from min(old, new effective
+// date) and triggers recompute after commit; unlike entry notes/tags-only
+// patches there is no no-recompute carve-out. Every persisted row change is
+// audited in the same transaction.
 func (s *LedgerService) PatchExit(ctx context.Context, id string, patch ExitPatch, actor core.Actor) (*core.Exit, error) {
 	actor, err := normalizeActor(actor)
 	if err != nil {
@@ -1294,6 +1347,11 @@ func (s *LedgerService) PatchExit(ctx context.Context, id string, patch ExitPatc
 		return nil, wrapNotFound(err, "exit", id)
 	}
 	trackerID := current.TrackerID
+	prefetch := []time.Time{current.ExitTime}
+	if patch.ExecutedAt.Set {
+		prefetch = append(prefetch, patch.ExecutedAt.Value)
+	}
+	eff := s.effectiveDates(ctx, prefetch...)
 
 	var result *core.Exit
 	var dirty bool
@@ -1511,7 +1569,7 @@ func (s *LedgerService) PatchExit(ctx context.Context, id string, patch ExitPatc
 			}
 		}
 
-		d := minDate(s.effective(beforeExit.ExitTime), s.effective(updated.ExitTime))
+		d := minDate(eff(beforeExit.ExitTime), eff(updated.ExitTime))
 		if err := tx.SetDirtyFrom(ctx, trackerID, d); err != nil {
 			return err
 		}
@@ -1543,6 +1601,7 @@ func (s *LedgerService) DeleteExit(ctx context.Context, id string, actor core.Ac
 		return wrapNotFound(err, "exit", id)
 	}
 	trackerID := current.TrackerID
+	eff := s.effectiveDates(ctx, current.ExitTime)
 
 	var dirty bool
 	type exitChange struct {
@@ -1650,7 +1709,7 @@ func (s *LedgerService) DeleteExit(ctx context.Context, id string, actor core.Ac
 			}
 		}
 
-		if err := tx.SetDirtyFrom(ctx, trackerID, s.effective(exit.ExitTime)); err != nil {
+		if err := tx.SetDirtyFrom(ctx, trackerID, eff(exit.ExitTime)); err != nil {
 			return err
 		}
 		dirty = true
@@ -1713,6 +1772,7 @@ func (s *LedgerService) CreateCashFlow(ctx context.Context, trackerID string, in
 	symbol := normalizeCashFlowSymbol(in.Symbol)
 	externalID := normalizeOptionalTrimmed(in.ExternalID)
 	note := cloneStringPtr(in.Note)
+	eff := s.effectiveDates(ctx, validated.OccurredAt)
 
 	var result *core.CashFlow
 	var created, dirty bool
@@ -1764,7 +1824,7 @@ func (s *LedgerService) CreateCashFlow(ctx context.Context, trackerID string, in
 		if err := s.insertAudit(ctx, tx, now, trackerID, EntityCashFlow, id, core.AuditActionCreate, nil, after, actor); err != nil {
 			return err
 		}
-		if err := tx.SetDirtyFrom(ctx, trackerID, s.effective(stored.OccurredAt)); err != nil {
+		if err := tx.SetDirtyFrom(ctx, trackerID, eff(stored.OccurredAt)); err != nil {
 			return err
 		}
 		result = stored
@@ -1796,6 +1856,11 @@ func (s *LedgerService) PatchCashFlow(ctx context.Context, id string, patch Cash
 		return nil, wrapNotFound(err, "cash flow", id)
 	}
 	trackerID := current.TrackerID
+	prefetch := []time.Time{current.OccurredAt}
+	if patch.OccurredAt.Set {
+		prefetch = append(prefetch, patch.OccurredAt.Value)
+	}
+	eff := s.effectiveDates(ctx, prefetch...)
 
 	var result *core.CashFlow
 	var dirty bool
@@ -1861,7 +1926,7 @@ func (s *LedgerService) PatchCashFlow(ctx context.Context, id string, patch Cash
 		if err := s.insertAudit(ctx, tx, now, trackerID, EntityCashFlow, id, core.AuditActionUpdate, b, a, actor); err != nil {
 			return err
 		}
-		d := minDate(s.effective(before.OccurredAt), s.effective(updated.OccurredAt))
+		d := minDate(eff(before.OccurredAt), eff(updated.OccurredAt))
 		if err := tx.SetDirtyFrom(ctx, trackerID, d); err != nil {
 			return err
 		}
@@ -1892,6 +1957,7 @@ func (s *LedgerService) DeleteCashFlow(ctx context.Context, id string, actor cor
 		return wrapNotFound(err, "cash flow", id)
 	}
 	trackerID := current.TrackerID
+	eff := s.effectiveDates(ctx, current.OccurredAt)
 
 	var dirty bool
 	err = s.store.WithTrackerTx(ctx, trackerID, func(tx Tx, tracker *core.Tracker) error {
@@ -1909,7 +1975,7 @@ func (s *LedgerService) DeleteCashFlow(ctx context.Context, id string, actor cor
 		if err := s.insertAudit(ctx, tx, now, trackerID, EntityCashFlow, cf.ID, core.AuditActionDelete, before, nil, actor); err != nil {
 			return err
 		}
-		if err := tx.SetDirtyFrom(ctx, trackerID, s.effective(cf.OccurredAt)); err != nil {
+		if err := tx.SetDirtyFrom(ctx, trackerID, eff(cf.OccurredAt)); err != nil {
 			return err
 		}
 		dirty = true

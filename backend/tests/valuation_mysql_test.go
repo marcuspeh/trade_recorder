@@ -119,6 +119,21 @@ func (m *valMkt) EnsureSessions(_ context.Context, from, to core.Date) ([]client
 	return out, nil
 }
 
+// Session implements services.EffectiveDateSource for the ledger's
+// calendar-aware effective trade dates. date is a UTC-midnight date marker of
+// the New York calendar date (clients.CachedSource.Session convention).
+func (m *valMkt) Session(_ context.Context, date time.Time) (clients.Session, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ensureErr != nil {
+		return clients.Session{}, m.ensureErr
+	}
+	d := core.Date(date.Format(core.DateLayout))
+	sess := valSession(d)
+	sess.Date = d
+	return sess, nil
+}
+
 func (m *valMkt) LastCompletedSession(_ context.Context, _ time.Time) (core.Date, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -205,9 +220,10 @@ func openValEnv(
 		trig = trigger(valSvc)
 	}
 	ledger := services.NewLedgerService(store, services.Config{
-		Now:     func() time.Time { return now },
-		Trigger: trig,
-		Logger:  discardLogger(),
+		Now:      func() time.Time { return now },
+		Trigger:  trig,
+		Calendar: market,
+		Logger:   discardLogger(),
 	})
 	idem := middleware.NewRepoIdempotencyStore(repositories.NewIdempotencyRepo(db))
 	analytics := services.NewAnalyticsService(services.NewSQLAnalyticsStore(db), services.AnalyticsServiceConfig{

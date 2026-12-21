@@ -57,11 +57,18 @@ func run() error {
 	}()
 
 	store := services.NewStore(db)
-	ledger := services.NewLedgerService(store, services.Config{Logger: logger})
 	idempotencyStore := middleware.NewRepoIdempotencyStore(repositories.NewIdempotencyRepo(db))
 
 	mds := clients.NewMDSSource(settings.MarketDataURL)
 	valuation, market := services.NewCachedValuationService(db, mds, services.ValuationServiceConfig{Logger: logger})
+	// Every ledger/cash-flow mutation runs the synchronous valuation recompute
+	// after commit and assigns calendar-aware §6.1 effective dates through the
+	// shared market cache (the same CachedSource the valuation service uses).
+	ledger := services.NewLedgerService(store, services.Config{
+		Trigger:  valuation,
+		Calendar: market,
+		Logger:   logger,
+	})
 	analytics := services.NewAnalyticsService(services.NewSQLAnalyticsStore(db), services.AnalyticsServiceConfig{
 		Calendar: market,
 		Logger:   logger,

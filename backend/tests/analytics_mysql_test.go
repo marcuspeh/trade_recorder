@@ -691,9 +691,10 @@ func TestIntegrationAnalyticsLiveBackfillsMissingDailyCloses(t *testing.T) {
 		Logger: discardLogger(),
 	})
 	ledger := services.NewLedgerService(store, services.Config{
-		Now:     now,
-		Trigger: valSvc,
-		Logger:  discardLogger(),
+		Now:      now,
+		Trigger:  valSvc,
+		Calendar: cached,
+		Logger:   discardLogger(),
 	})
 	analytics := services.NewAnalyticsService(services.NewSQLAnalyticsStore(db), services.AnalyticsServiceConfig{
 		Calendar: cached,

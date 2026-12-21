@@ -322,9 +322,9 @@ func (t *sqlTx) InsertAudit(ctx context.Context, a core.AuditLog) error {
 // --- effective trade date seam ---
 
 // EffectiveDateFunc assigns an effective trade date (design §6.1) to a ledger
-// event timestamp. M1-09 uses the injected New York calendar date; M2-03
-// replaces the default with the full §6.1 close-aware rule (trading day and
-// session_close_utc, after-hours/weekend → next trading day).
+// event timestamp. Production wires the calendar-aware rule through
+// CachedEffectiveDate / CalendarEffectiveDate; DefaultEffectiveDate is the
+// New York calendar date fallback and a simple seam for tests.
 type EffectiveDateFunc func(ts time.Time) core.Date
 
 var (
@@ -353,9 +353,10 @@ func NewYorkLocation() *time.Location {
 }
 
 // DefaultEffectiveDate returns the America/New_York calendar date of ts.
-// It is the M1-09 placeholder for design §6.1: it does not yet account for
-// trading days/session close (weekends and after-hours events are not moved to
-// the next session), which M2-03 will add once market_days is available.
+// It is the fallback for the calendar-aware §6.1 rule when the trading
+// calendar is unavailable (and a simple seam for tests): it never moves a
+// timestamp forward, so it is always on or before the true effective date and
+// remains safe for the dirty marker's LEAST semantics.
 func DefaultEffectiveDate(ts time.Time) core.Date {
 	return core.Date(ts.In(loadNewYork()).Format(core.DateLayout))
 }
@@ -363,8 +364,8 @@ func DefaultEffectiveDate(ts time.Time) core.Date {
 // --- valuation recompute hook ---
 
 // ValuationTrigger is called synchronously after a ledger/cash-flow mutation
-// commits and sets the tracker's dirty marker. M2-08 wires the real valuation
-// service here; nil is a no-op for M1.
+// commits and sets the tracker's dirty marker. The production wiring passes
+// *ValuationService; nil is a no-op for tests.
 type ValuationTrigger interface {
 	Recompute(ctx context.Context, trackerID string) error
 }
