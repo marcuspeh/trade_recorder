@@ -11,6 +11,8 @@ github.com/klauspost/compress v1.15.9 h1:wKRjX6JRtDdrE9qwa4b/Cip7ACOshUI4smpCQan
 github.com/klauspost/compress v1.15.9/go.mod h1:PhcZ0MbTNciWF3rruxRgKxI5NkcHHrHUDtV4Yw2GlzU=
 github.com/marcuspeh/logging/sdk/go v0.0.0-20261205144302-5db08e819109 h1:h05gm0RSAKLJ1AeYw7z6rSHAs7aI8IAbaikKiGs1t/4=
 github.com/marcuspeh/logging/sdk/go v0.0.0-20261205144302-5db08e819109/go.mod h1:SA/8faYJIMGunMFeVc5HPlZ6PcCKdMx6EfgkQJ9mAJs=
+github.com/marcuspeh/market-data-service/sdk/go v0.0.0-20261219173111-4fb61056def9 h1:rLsk25GJsOGev6Z/RMSQI6uSpbZQNesiHO+0/O9KvpM=
+github.com/marcuspeh/market-data-service/sdk/go v0.0.0-20261219173111-4fb61056def9/go.mod h1:qcnKzD4TPO4Gy2Y55jLkcwDRvOqFRcCgn/ow3yjygNU=
 github.com/oklog/ulid/v2 v2.1.1 h1:suPZ4ARWLOJLegGFiZZ1dFAkqzhMjL3J1TzI+5wHz8s=
 github.com/oklog/ulid/v2 v2.1.1/go.mod h1:rcEKHmBBKfef9DhnvX7y1HZBYxjXb0cP5ExxNsTT1QQ=
 github.com/pborman/getopt v0.0.0-20170112200414-7148bc3a4c30/go.mod h1:85jBQOZwpVEaDAr341tbn15RS4fCAsIst0qp7i8ex1o=
