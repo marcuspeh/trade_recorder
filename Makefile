@@ -8,9 +8,9 @@ help:
 	@echo "  dev-backend       - Run backend service locally"
 	@echo "  dev-frontend      - Run frontend dev server (once scaffolded)"
 	@echo "  build             - Build backend binary"
-	@echo "  test              - Run backend unit + integration tests (integration skips without a test DB)"
+	@echo "  test              - Run backend and SDK unit tests (integration skips without a test DB)"
 	@echo "  test-integration  - Start compose mysql-test, run integration tests, tear it down"
-	@echo "  lint              - Vet and check formatting of backend"
+	@echo "  lint              - Vet and check formatting of backend and SDK"
 	@echo "  clean             - Remove build/cache artifacts"
 
 dev-backend:
@@ -24,6 +24,7 @@ build:
 
 test:
 	cd backend && go test ./...
+	cd sdk/go && go test ./...
 
 test-integration:
 	docker compose -f backend/docker-compose.test.yml up -d --wait
@@ -35,6 +36,8 @@ test-integration:
 lint:
 	cd backend && go vet ./...
 	@cd backend && test -z "$$(gofmt -l .)" || (echo "gofmt needed:"; gofmt -l .; exit 1)
+	cd sdk/go && go vet ./...
+	@cd sdk/go && test -z "$$(gofmt -l .)" || (echo "gofmt needed:"; gofmt -l .; exit 1)
 
 clean:
 	rm -rf backend/bin
