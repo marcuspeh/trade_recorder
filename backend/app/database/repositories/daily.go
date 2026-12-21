@@ -91,6 +91,18 @@ func (r *DailyRepo) DeleteFromDate(ctx context.Context, trackerID string, fromDa
 	return nil
 }
 
+// DeleteForTracker deletes every daily row for a tracker, used by a full
+// rebuild when no dirty marker bounds the replaced range.
+func (r *DailyRepo) DeleteForTracker(ctx context.Context, trackerID string) error {
+	if _, err := r.q.ExecContext(ctx,
+		"DELETE FROM tracker_daily WHERE tracker_id = ?",
+		trackerID,
+	); err != nil {
+		return fmt.Errorf("tracker_daily: delete for tracker: %w", err)
+	}
+	return nil
+}
+
 // DeleteAfterDate deletes a tracker's daily rows strictly after date
 // (trade_date > date), used to trim rows beyond the new valuation horizon.
 func (r *DailyRepo) DeleteAfterDate(ctx context.Context, trackerID string, date core.Date) error {

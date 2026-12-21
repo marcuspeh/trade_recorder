@@ -90,6 +90,15 @@ func TestDailyDeleteFromDateAndAfterDate(t *testing.T) {
 			t.Fatalf("DeleteAfterDate: %v", err)
 		}
 	})
+	t.Run("DeleteForTracker", func(t *testing.T) {
+		db, mock := newMock(t)
+		mock.ExpectExec(quote("DELETE FROM tracker_daily WHERE tracker_id = ?")).
+			WithArgs("trk_1").
+			WillReturnResult(sqlmock.NewResult(0, 4))
+		if err := NewDailyRepo(db).DeleteForTracker(context.Background(), "trk_1"); err != nil {
+			t.Fatalf("DeleteForTracker: %v", err)
+		}
+	})
 }
 
 func TestDailyListBoundsAndScan(t *testing.T) {

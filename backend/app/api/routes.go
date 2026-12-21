@@ -32,6 +32,16 @@ type DailyReader interface {
 	List(ctx context.Context, trackerID string) ([]core.DailyRow, error)
 }
 
+// LastSessionProvider supplies the expected live valuation horizon (the last
+// completed trading session) for the tracker stale-data indicator. It is
+// optional: when nil, or when the call fails (for example market-data is
+// unavailable), expected_last_session is null and the detail/list request
+// still succeeds; stale then reflects recompute_pending only.
+// *services.ValuationService satisfies it.
+type LastSessionProvider interface {
+	LastCompletedSession(ctx context.Context) (core.Date, error)
+}
+
 // SQLDailyReader adapts repositories.DailyRepo to DailyReader for production.
 type SQLDailyReader struct {
 	repo *repositories.DailyRepo
@@ -55,17 +65,19 @@ type Deps struct {
 	Service     *services.LedgerService
 	Store       services.Store
 	Daily       DailyReader
+	LastSession LastSessionProvider
 	DB          Pinger
 	Logger      *slog.Logger
 	Idempotency middleware.IdempotencyStore
 }
 
 type handler struct {
-	svc    *services.LedgerService
-	store  services.Store
-	daily  DailyReader
-	db     Pinger
-	logger *slog.Logger
+	svc         *services.LedgerService
+	store       services.Store
+	daily       DailyReader
+	lastSession LastSessionProvider
+	db          Pinger
+	logger      *slog.Logger
 }
 
 // NewRouter builds the full API handler chain:
@@ -89,11 +101,12 @@ func NewRouter(deps Deps) http.Handler {
 		logger = slog.Default()
 	}
 	h := &handler{
-		svc:    deps.Service,
-		store:  deps.Store,
-		daily:  deps.Daily,
-		db:     deps.DB,
-		logger: logger,
+		svc:         deps.Service,
+		store:       deps.Store,
+		daily:       deps.Daily,
+		lastSession: deps.LastSession,
+		db:          deps.DB,
+		logger:      logger,
 	}
 	mux := http.NewServeMux()
 	h.register(mux)
@@ -233,6 +246,41 @@ func (h *handler) trackerAggregates(ctx context.Context, trackerID string) (int,
 	return openLots, core.RoundMoney(realized), nil
 }
 
+// lastSessionCache resolves the expected session at most once per request,
+// and only when the request includes a live, non-archived tracker.
+type lastSessionCache struct {
+	resolved bool
+	date     *core.Date
+}
+
+// expectedLastSessionFor returns the expected live session for t. Backtest
+// trackers are valued to ended_at and archived trackers are frozen (the daily
+// job skips them), so comparing them to the latest session would report stale
+// forever; those trackers get nil and stale reflects recompute_pending only.
+// Provider failures are non-fatal (logged, nil returned) so detail/list keeps
+// working when market-data is down.
+//
+// A live tracker that has not started yet (started_at after the last completed
+// session) has last_valued_date == null and therefore reports stale=true until
+// its first valuation; this accepted simplification is safe because clients
+// can compare started_at against expected_last_session.
+func (h *handler) expectedLastSessionFor(ctx context.Context, t core.Tracker, cache *lastSessionCache) *core.Date {
+	if h.lastSession == nil || t.Mode != core.ModeLive || t.Archived {
+		return nil
+	}
+	if !cache.resolved {
+		cache.resolved = true
+		d, err := h.lastSession.LastCompletedSession(ctx)
+		if err != nil {
+			h.logger.WarnContext(ctx, "expected last session unavailable",
+				"request_id", middleware.RequestIDFromContext(ctx), "err", err)
+		} else if d.Valid() {
+			cache.date = &d
+		}
+	}
+	return cache.date
+}
+
 // trackerDetail builds the tracker detail response from metadata plus the
 // latest tracker_daily row when one exists. Without daily rows (M1 before
 // valuation) cash and equity are null, never 0.
@@ -251,8 +299,10 @@ func (h *handler) trackerDetail(ctx context.Context, t core.Tracker) (trackerDet
 		e := core.MoneyJSON(last.Equity)
 		equity = &e
 	}
+	var cache lastSessionCache
+	expected := h.expectedLastSessionFor(ctx, t, &cache)
 	return trackerDetailJSON{
-		trackerJSON: toTrackerJSON(t, lastDate),
+		trackerJSON: toTrackerJSON(t, lastDate, expected),
 		Cash:        cash,
 		Equity:      equity,
 	}, nil
@@ -311,6 +361,7 @@ func (h *handler) listTrackers(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, r, err)
 		return
 	}
+	var sessionCache lastSessionCache
 	out := make([]trackerSummaryJSON, 0, len(trackers))
 	for _, t := range trackers {
 		rows, err := h.dailyRows(r.Context(), t.ID)
@@ -334,7 +385,7 @@ func (h *handler) listTrackers(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out = append(out, trackerSummaryJSON{
-			trackerJSON: toTrackerJSON(t, lastDate),
+			trackerJSON: toTrackerJSON(t, lastDate, h.expectedLastSessionFor(r.Context(), t, &sessionCache)),
 			Equity:      equity,
 			TWR:         twr,
 			OpenLots:    openLots,

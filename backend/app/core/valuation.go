@@ -49,13 +49,14 @@ type TradingCalendar interface {
 	NextTradingDay(date Date) (next Date, ok bool)
 }
 
-// markLookbackTradingDays bounds the backward lookback used to seed
+// MarkLookbackTradingDays bounds the backward lookback used to seed
 // carry-forward marks before the first valuation date (design §6.3). The
 // builder walks at most this many prior trading days, querying Marks, to find
 // the latest prior close for each symbol. Missing calendar answers stop the
 // lookback without error; symbols with no close in the window fall back to
-// NO_MARK and mark at lot cost.
-const markLookbackTradingDays = 10
+// NO_MARK and mark at lot cost. Callers that pre-fetch marks before calling
+// BuildDailyRows use this constant to cover the same window.
+const MarkLookbackTradingDays = 10
 
 // EffectiveDate assigns the effective trade date to a ledger timestamp using
 // the one date rule of design §6.1:
@@ -255,7 +256,7 @@ type ValuationInput struct {
 //     latest prior close is carried forward and MISSING_MARK:<SYMBOL> is added
 //     to the row flags. Prior closes are tracked across the valuation trading
 //     dates scanned so far; before the first valuation date the builder looks
-//     back up to markLookbackTradingDays trading days via Calendar.Session and
+//     back up to MarkLookbackTradingDays trading days via Calendar.Session and
 //     Marks to seed each symbol's last close (a missing calendar answer simply
 //     ends that lookback). Thus a missing bar on the first valuation date
 //     carries forward an available prior close when one exists in the bound.
@@ -506,7 +507,7 @@ func BuildDailyRows(in ValuationInput) ([]DailyRow, error) {
 	resolutions := make([]markResolution, len(symbols))
 
 	// Seed carry-forward state with prior closes before the first valuation
-	// date, walking backward at most markLookbackTradingDays trading days.
+	// date, walking backward at most MarkLookbackTradingDays trading days.
 	// A missing calendar answer ends the lookback without error.
 	if len(symbols) > 0 {
 		cur, err := time.Parse(DateLayout, string(dates[0]))
@@ -514,7 +515,7 @@ func BuildDailyRows(in ValuationInput) ([]DailyRow, error) {
 			return nil, fmt.Errorf("core: valuation: parse first date %q: %w", dates[0], err)
 		}
 		seeded, tradingDays := 0, 0
-		for tradingDays < markLookbackTradingDays && seeded < len(symbols) {
+		for tradingDays < MarkLookbackTradingDays && seeded < len(symbols) {
 			cur = cur.AddDate(0, 0, -1)
 			date := Date(cur.Format(DateLayout))
 			day, ok := in.Calendar.Session(date)

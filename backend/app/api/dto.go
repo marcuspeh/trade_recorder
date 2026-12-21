@@ -73,25 +73,27 @@ func warningsJSON(ws []core.WarningCode) []string {
 // trackerJSON is the common tracker representation returned by detail and
 // embedded (flattened) in list summaries.
 type trackerJSON struct {
-	ID               string          `json:"id"`
-	Key              string          `json:"key"`
-	Mode             core.Mode       `json:"mode"`
-	Name             string          `json:"name"`
-	StrategyName     *string         `json:"strategy_name"`
-	RunID            *string         `json:"run_id"`
-	BrokerAccount    *string         `json:"broker_account"`
-	BaseCurrency     string          `json:"base_currency"`
-	StartedAt        string          `json:"started_at"`
-	EndedAt          *string         `json:"ended_at"`
-	Meta             json.RawMessage `json:"meta"`
-	Notes            *string         `json:"notes"`
-	Tags             []string        `json:"tags"`
-	Archived         bool            `json:"archived"`
-	RecomputePending bool            `json:"recompute_pending"`
-	LastValuedDate   *string         `json:"last_valued_date"`
-	CreatedAt        string          `json:"created_at"`
-	UpdatedAt        string          `json:"updated_at"`
-	LastSeenAt       string          `json:"last_seen_at"`
+	ID                  string          `json:"id"`
+	Key                 string          `json:"key"`
+	Mode                core.Mode       `json:"mode"`
+	Name                string          `json:"name"`
+	StrategyName        *string         `json:"strategy_name"`
+	RunID               *string         `json:"run_id"`
+	BrokerAccount       *string         `json:"broker_account"`
+	BaseCurrency        string          `json:"base_currency"`
+	StartedAt           string          `json:"started_at"`
+	EndedAt             *string         `json:"ended_at"`
+	Meta                json.RawMessage `json:"meta"`
+	Notes               *string         `json:"notes"`
+	Tags                []string        `json:"tags"`
+	Archived            bool            `json:"archived"`
+	RecomputePending    bool            `json:"recompute_pending"`
+	LastValuedDate      *string         `json:"last_valued_date"`
+	ExpectedLastSession *string         `json:"expected_last_session"`
+	Stale               bool            `json:"stale"`
+	CreatedAt           string          `json:"created_at"`
+	UpdatedAt           string          `json:"updated_at"`
+	LastSeenAt          string          `json:"last_seen_at"`
 }
 
 type trackerDetailJSON struct {
@@ -112,32 +114,46 @@ type trackersListJSON struct {
 	Trackers []trackerSummaryJSON `json:"trackers"`
 }
 
-func toTrackerJSON(t core.Tracker, lastValuedDate *core.Date) trackerJSON {
-	var lvd *string
+// toTrackerJSON builds the shared tracker wire shape. expectedLastSession is
+// the tracker's expected live horizon when known (nil for backtest/archived
+// trackers or when the market-data session lookup is unavailable). stale is
+// true when a recompute is pending or the stored series ends before the
+// expected session.
+func toTrackerJSON(t core.Tracker, lastValuedDate, expectedLastSession *core.Date) trackerJSON {
+	var lvd, els *string
 	if lastValuedDate != nil {
 		s := string(*lastValuedDate)
 		lvd = &s
 	}
+	if expectedLastSession != nil {
+		s := string(*expectedLastSession)
+		els = &s
+	}
+	recomputePending := t.ValuationDirtyFrom != nil
+	stale := recomputePending ||
+		(expectedLastSession != nil && (lastValuedDate == nil || *lastValuedDate < *expectedLastSession))
 	return trackerJSON{
-		ID:               t.ID,
-		Key:              t.Key,
-		Mode:             t.Mode,
-		Name:             t.Name,
-		StrategyName:     t.StrategyName,
-		RunID:            t.RunID,
-		BrokerAccount:    t.BrokerAccount,
-		BaseCurrency:     t.BaseCurrency,
-		StartedAt:        jsonTime(t.StartedAt),
-		EndedAt:          jsonTimePtr(t.EndedAt),
-		Meta:             rawJSON(t.Meta),
-		Notes:            t.Notes,
-		Tags:             nonNilStrings(t.Tags),
-		Archived:         t.Archived,
-		RecomputePending: t.ValuationDirtyFrom != nil,
-		LastValuedDate:   lvd,
-		CreatedAt:        jsonTime(t.CreatedAt),
-		UpdatedAt:        jsonTime(t.UpdatedAt),
-		LastSeenAt:       jsonTime(t.LastSeenAt),
+		ID:                  t.ID,
+		Key:                 t.Key,
+		Mode:                t.Mode,
+		Name:                t.Name,
+		StrategyName:        t.StrategyName,
+		RunID:               t.RunID,
+		BrokerAccount:       t.BrokerAccount,
+		BaseCurrency:        t.BaseCurrency,
+		StartedAt:           jsonTime(t.StartedAt),
+		EndedAt:             jsonTimePtr(t.EndedAt),
+		Meta:                rawJSON(t.Meta),
+		Notes:               t.Notes,
+		Tags:                nonNilStrings(t.Tags),
+		Archived:            t.Archived,
+		RecomputePending:    recomputePending,
+		LastValuedDate:      lvd,
+		ExpectedLastSession: els,
+		Stale:               stale,
+		CreatedAt:           jsonTime(t.CreatedAt),
+		UpdatedAt:           jsonTime(t.UpdatedAt),
+		LastSeenAt:          jsonTime(t.LastSeenAt),
 	}
 }
 

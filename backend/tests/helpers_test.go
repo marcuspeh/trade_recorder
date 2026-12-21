@@ -184,7 +184,13 @@ type testEnv struct {
 	router http.Handler
 }
 
-func newTestEnv(t *testing.T) *testEnv {
+type testEnvOption func(*api.Deps)
+
+func withLastSession(p api.LastSessionProvider) testEnvOption {
+	return func(d *api.Deps) { d.LastSession = p }
+}
+
+func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 	t.Helper()
 	env := &testEnv{
 		t:      t,
@@ -198,15 +204,52 @@ func newTestEnv(t *testing.T) *testEnv {
 		Now:    func() time.Time { return env.now },
 		Logger: discardLogger(),
 	})
-	env.router = api.NewRouter(api.Deps{
+	deps := api.Deps{
 		Service:     env.svc,
 		Store:       env.store,
 		Daily:       env.daily,
 		DB:          env.pinger,
 		Logger:      discardLogger(),
 		Idempotency: env.idem,
-	})
+	}
+	for _, opt := range opts {
+		opt(&deps)
+	}
+	env.router = api.NewRouter(deps)
 	return env
+}
+
+// fakeLastSession is a configurable LastSessionProvider for API tests.
+type fakeLastSession struct {
+	mu    sync.Mutex
+	date  core.Date
+	err   error
+	calls int
+}
+
+func (f *fakeLastSession) LastCompletedSession(_ context.Context) (core.Date, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return f.date, f.err
+}
+
+func (f *fakeLastSession) Set(date core.Date, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.date, f.err = date, err
+}
+
+func (f *fakeLastSession) Calls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.calls
+}
+
+func (f *fakeLastSession) ResetCalls() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = 0
 }
 
 type reqOption func(*http.Request)

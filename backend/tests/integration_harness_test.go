@@ -194,8 +194,9 @@ func isMySQLDuplicate(err error) bool {
 // --- full-stack HTTP environment over MySQL ---
 
 type mysqlEnvConfig struct {
-	now     func() time.Time
-	trigger services.ValuationTrigger
+	now         func() time.Time
+	trigger     services.ValuationTrigger
+	lastSession api.LastSessionProvider
 }
 
 type mysqlEnvOption func(*mysqlEnvConfig)
@@ -206,6 +207,10 @@ func withMySQLTrigger(tr services.ValuationTrigger) mysqlEnvOption {
 
 func withMySQLNow(now time.Time) mysqlEnvOption {
 	return func(c *mysqlEnvConfig) { c.now = func() time.Time { return now } }
+}
+
+func withMySQLLastSession(p api.LastSessionProvider) mysqlEnvOption {
+	return func(c *mysqlEnvConfig) { c.lastSession = p }
 }
 
 type mysqlEnv struct {
@@ -239,6 +244,7 @@ func newMySQLEnv(t *testing.T, opts ...mysqlEnvOption) *mysqlEnv {
 		Service:     ledger,
 		Store:       store,
 		Daily:       api.NewSQLDailyReader(db),
+		LastSession: cfg.lastSession,
 		DB:          db,
 		Logger:      discardLogger(),
 		Idempotency: idem,
