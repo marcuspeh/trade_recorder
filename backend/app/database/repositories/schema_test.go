@@ -187,6 +187,25 @@ func TestStaticSQLSelectColumnsMatchSchema(t *testing.T) {
 	}
 }
 
+func TestLatestDailyClosesSelectColumnsMatchSchema(t *testing.T) {
+	schema := loadSchemaColumns(t)
+	const fromMarker = " FROM daily_closes"
+	if !strings.HasPrefix(latestDailyClosesSQLPrefix, "SELECT ") || !strings.Contains(latestDailyClosesSQLPrefix, fromMarker) {
+		t.Fatalf("unexpected latestDailyClosesSQLPrefix: %s", latestDailyClosesSQLPrefix)
+	}
+	raw := latestDailyClosesSQLPrefix[len("SELECT "):strings.Index(latestDailyClosesSQLPrefix, fromMarker)]
+	var cols []string
+	for _, c := range strings.Split(raw, ",") {
+		c = strings.TrimSpace(c)
+		c = strings.TrimPrefix(c, "dc.")
+		c = strings.Trim(c, "`")
+		cols = append(cols, strings.ToLower(c))
+	}
+	assertColumnsExist(t, schema, "daily_closes", "latestDailyClosesSQL", cols)
+	assertColumnsExist(t, schema, "daily_closes", "latestDailyClosesSQL subquery",
+		[]string{"symbol", "trade_date"})
+}
+
 func TestSoftDeleteReadSQLFilters(t *testing.T) {
 	// Active-only reads of soft-deletable tables must filter deleted_at IS NULL.
 	activeOnly := []struct {

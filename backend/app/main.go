@@ -62,6 +62,10 @@ func run() error {
 
 	mds := clients.NewMDSSource(settings.MarketDataURL)
 	valuation, market := services.NewCachedValuationService(db, mds, services.ValuationServiceConfig{Logger: logger})
+	analytics := services.NewAnalyticsService(services.NewSQLAnalyticsStore(db), services.AnalyticsServiceConfig{
+		Calendar: market,
+		Logger:   logger,
+	})
 	scheduler, err := services.NewValuationScheduler(services.ValuationSchedulerConfig{
 		Valuator:      valuation,
 		Calendar:      market,
@@ -75,8 +79,7 @@ func run() error {
 
 	router := api.NewRouter(api.Deps{
 		Service:     ledger,
-		Store:       store,
-		Daily:       api.NewSQLDailyReader(db),
+		Analytics:   analytics,
 		LastSession: valuation,
 		DB:          db,
 		Logger:      logger,

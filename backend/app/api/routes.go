@@ -2,19 +2,14 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/shopspring/decimal"
-
 	"github.com/marcuspeh/trade_recorder/backend/app/core"
-	"github.com/marcuspeh/trade_recorder/backend/app/database/repositories"
 	"github.com/marcuspeh/trade_recorder/backend/app/middleware"
 	"github.com/marcuspeh/trade_recorder/backend/app/services"
 )
@@ -22,14 +17,6 @@ import (
 // Pinger is the readiness check dependency; *sql.DB satisfies it.
 type Pinger interface {
 	PingContext(ctx context.Context) error
-}
-
-// DailyReader supplies a tracker's stored tracker_daily rows for list
-// summaries and detail (ordered by trade_date ascending). It is optional:
-// when nil, or when a tracker has no rows yet (valuation is M2), valuation
-// fields degrade to null rather than 0.
-type DailyReader interface {
-	List(ctx context.Context, trackerID string) ([]core.DailyRow, error)
 }
 
 // LastSessionProvider supplies the expected live valuation horizon (the last
@@ -42,29 +29,12 @@ type LastSessionProvider interface {
 	LastCompletedSession(ctx context.Context) (core.Date, error)
 }
 
-// SQLDailyReader adapts repositories.DailyRepo to DailyReader for production.
-type SQLDailyReader struct {
-	repo *repositories.DailyRepo
-}
-
-// NewSQLDailyReader returns a DailyReader backed by q (*sql.DB).
-func NewSQLDailyReader(q repositories.Querier) *SQLDailyReader {
-	return &SQLDailyReader{repo: repositories.NewDailyRepo(q)}
-}
-
-// List returns all tracker_daily rows for trackerID in trade_date order.
-func (r *SQLDailyReader) List(ctx context.Context, trackerID string) ([]core.DailyRow, error) {
-	return r.repo.List(ctx, trackerID, nil, nil)
-}
-
-// Deps are the router's dependencies. Service, Store and Idempotency are
-// required; Logger defaults to slog.Default; Daily may be nil (no valuation
-// rows yet); DB may be nil in tests that do not exercise /readyz (which then
-// responds 503).
+// Deps are the router's dependencies. Service, Analytics and Idempotency are
+// required; Logger defaults to slog.Default; DB may be nil in tests that do
+// not exercise /readyz (which then responds 503).
 type Deps struct {
 	Service     *services.LedgerService
-	Store       services.Store
-	Daily       DailyReader
+	Analytics   *services.AnalyticsService
 	LastSession LastSessionProvider
 	DB          Pinger
 	Logger      *slog.Logger
@@ -73,8 +43,7 @@ type Deps struct {
 
 type handler struct {
 	svc         *services.LedgerService
-	store       services.Store
-	daily       DailyReader
+	analytics   *services.AnalyticsService
 	lastSession LastSessionProvider
 	db          Pinger
 	logger      *slog.Logger
@@ -90,11 +59,11 @@ func NewRouter(deps Deps) http.Handler {
 	if deps.Service == nil {
 		panic("api: nil LedgerService")
 	}
-	if deps.Store == nil {
-		panic("api: nil Store")
-	}
 	if deps.Idempotency == nil {
 		panic("api: nil IdempotencyStore")
+	}
+	if deps.Analytics == nil {
+		panic("api: nil AnalyticsService")
 	}
 	logger := deps.Logger
 	if logger == nil {
@@ -102,8 +71,7 @@ func NewRouter(deps Deps) http.Handler {
 	}
 	h := &handler{
 		svc:         deps.Service,
-		store:       deps.Store,
-		daily:       deps.Daily,
+		analytics:   deps.Analytics,
 		lastSession: deps.LastSession,
 		db:          deps.DB,
 		logger:      logger,
@@ -145,6 +113,12 @@ func (h *handler) register(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /api/v1/exits/{id}", h.patchExit)
 	mux.HandleFunc("DELETE /api/v1/exits/{id}", h.deleteExit)
 
+	mux.HandleFunc("GET /api/v1/trackers/{id}/positions", h.positions)
+	mux.HandleFunc("GET /api/v1/trackers/{id}/trades", h.trades)
+	mux.HandleFunc("GET /api/v1/trackers/{id}/equity", h.equity)
+	mux.HandleFunc("GET /api/v1/trackers/{id}/stats", h.stats)
+	mux.HandleFunc("GET /api/v1/overview", h.overview)
+
 	mux.HandleFunc("GET /api/v1/audit", h.listAudit)
 
 	// Catch-all so unknown routes return the JSON error envelope.
@@ -178,73 +152,6 @@ func (h *handler) notFound(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- trackers ---
-
-func sortedDailyRows(rows []core.DailyRow) []core.DailyRow {
-	if len(rows) < 2 {
-		return rows
-	}
-	out := make([]core.DailyRow, len(rows))
-	copy(out, rows)
-	sort.SliceStable(out, func(i, j int) bool { return out[i].TradeDate < out[j].TradeDate })
-	return out
-}
-
-func latestDailyRow(rows []core.DailyRow) *core.DailyRow {
-	if len(rows) == 0 {
-		return nil
-	}
-	row := rows[len(rows)-1]
-	return &row
-}
-
-// chainDailyReturns derives cumulative TWR from stored tracker_daily rows by
-// chaining daily_return: Π(1 + r) − 1, rounded to 12 dp. M2-07 replaces this
-// provisional derivation with the analytics service; M1 only exposes it when
-// daily rows exist.
-func chainDailyReturns(rows []core.DailyRow) decimal.Decimal {
-	one := decimal.NewFromInt(1)
-	index := one
-	for _, row := range rows {
-		index = index.Mul(one.Add(row.DailyReturn))
-	}
-	return core.RoundReturn(index.Sub(one))
-}
-
-func (h *handler) dailyRows(ctx context.Context, trackerID string) ([]core.DailyRow, error) {
-	if h.daily == nil {
-		return nil, nil
-	}
-	rows, err := h.daily.List(ctx, trackerID)
-	if err != nil {
-		return nil, err
-	}
-	return sortedDailyRows(rows), nil
-}
-
-// trackerAggregates returns the open-lot count (entries with remaining
-// quantity > 0) and the tracker's realized PnL aggregate (sum of active exit
-// allocation PnLs) from the ledger store.
-func (h *handler) trackerAggregates(ctx context.Context, trackerID string) (int, decimal.Decimal, error) {
-	entries, err := h.store.ListEntriesByTracker(ctx, trackerID, services.EntryFilter{})
-	if err != nil {
-		return 0, decimal.Zero, err
-	}
-	openLots := 0
-	realized := decimal.Zero
-	for _, e := range entries {
-		if e.RemainingQuantity.IsPositive() {
-			openLots++
-		}
-		exits, err := h.store.ListActiveExitsByEntry(ctx, e.ID)
-		if err != nil {
-			return 0, decimal.Zero, err
-		}
-		for _, ex := range exits {
-			realized = realized.Add(ex.RealizedPnL)
-		}
-	}
-	return openLots, core.RoundMoney(realized), nil
-}
 
 // lastSessionCache resolves the expected session at most once per request,
 // and only when the request includes a live, non-archived tracker.
@@ -282,29 +189,23 @@ func (h *handler) expectedLastSessionFor(ctx context.Context, t core.Tracker, ca
 }
 
 // trackerDetail builds the tracker detail response from metadata plus the
-// latest tracker_daily row when one exists. Without daily rows (M1 before
-// valuation) cash and equity are null, never 0.
+// analytics summary (latest tracker_daily row, TWR, open lots, realized PnL,
+// win rate). Without daily rows cash, equity and TWR are null, never 0.
 func (h *handler) trackerDetail(ctx context.Context, t core.Tracker) (trackerDetailJSON, error) {
-	rows, err := h.dailyRows(ctx, t.ID)
+	summary, err := h.analytics.TrackerSummary(ctx, t)
 	if err != nil {
 		return trackerDetailJSON{}, err
-	}
-	var lastDate *core.Date
-	var cash, equity *json.Number
-	if last := latestDailyRow(rows); last != nil {
-		d := last.TradeDate
-		lastDate = &d
-		c := core.MoneyJSON(last.Cash)
-		cash = &c
-		e := core.MoneyJSON(last.Equity)
-		equity = &e
 	}
 	var cache lastSessionCache
 	expected := h.expectedLastSessionFor(ctx, t, &cache)
 	return trackerDetailJSON{
-		trackerJSON: toTrackerJSON(t, lastDate, expected),
-		Cash:        cash,
-		Equity:      equity,
+		trackerJSON: toTrackerJSON(t, summary.LatestDate, expected),
+		Cash:        moneyPtr(summary.LatestCash),
+		Equity:      moneyPtr(summary.LatestEquity),
+		TWR:         returnPtr(summary.TWR),
+		OpenLots:    summary.OpenLots,
+		RealizedPnL: core.MoneyJSON(summary.RealizedPnL),
+		WinRate:     returnPtr(summary.WinRate),
 	}, nil
 }
 
@@ -364,35 +265,27 @@ func (h *handler) listTrackers(w http.ResponseWriter, r *http.Request) {
 	var sessionCache lastSessionCache
 	out := make([]trackerSummaryJSON, 0, len(trackers))
 	for _, t := range trackers {
-		rows, err := h.dailyRows(r.Context(), t.ID)
+		summary, err := h.analytics.TrackerSummary(r.Context(), t)
 		if err != nil {
 			h.writeError(w, r, err)
 			return
 		}
-		var lastDate *core.Date
-		var equity, twr *json.Number
-		if last := latestDailyRow(rows); last != nil {
-			d := last.TradeDate
-			lastDate = &d
-			eq := core.MoneyJSON(last.Equity)
-			equity = &eq
-			n := core.ReturnJSON(chainDailyReturns(rows))
-			twr = &n
-		}
-		openLots, realized, err := h.trackerAggregates(r.Context(), t.ID)
-		if err != nil {
-			h.writeError(w, r, err)
-			return
-		}
-		out = append(out, trackerSummaryJSON{
-			trackerJSON: toTrackerJSON(t, lastDate, h.expectedLastSessionFor(r.Context(), t, &sessionCache)),
-			Equity:      equity,
-			TWR:         twr,
-			OpenLots:    openLots,
-			RealizedPnL: core.MoneyJSON(realized),
-		})
+		out = append(out, trackerSummaryFromAnalytics(summary, h.expectedLastSessionFor(r.Context(), t, &sessionCache)))
 	}
 	writeJSON(w, http.StatusOK, trackersListJSON{Trackers: out})
+}
+
+// trackerSummaryFromAnalytics converts an analytics TrackerSummary to the list
+// wire shape.
+func trackerSummaryFromAnalytics(s services.TrackerSummary, expected *core.Date) trackerSummaryJSON {
+	return trackerSummaryJSON{
+		trackerJSON: toTrackerJSON(s.Tracker, s.LatestDate, expected),
+		Equity:      moneyPtr(s.LatestEquity),
+		TWR:         returnPtr(s.TWR),
+		OpenLots:    s.OpenLots,
+		RealizedPnL: core.MoneyJSON(s.RealizedPnL),
+		WinRate:     returnPtr(s.WinRate),
+	}
 }
 
 func (h *handler) getTracker(w http.ResponseWriter, r *http.Request) {
@@ -731,4 +624,108 @@ func (h *handler) listAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, auditListJSON{Audit: auditsToJSON(rows)})
+}
+
+// --- analytics reads ---
+
+func (h *handler) positions(w http.ResponseWriter, r *http.Request) {
+	positions, err := h.analytics.Positions(r.Context(), r.PathValue("id"))
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, positionsListJSON{Positions: openPositionsToJSON(positions)})
+}
+
+func (h *handler) trades(w http.ResponseWriter, r *http.Request) {
+	filter, err := parseTradeFilter(r)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	trades, err := h.analytics.Trades(r.Context(), r.PathValue("id"), filter)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tradesListJSON{Trades: tradesToJSON(trades)})
+}
+
+func (h *handler) equity(w http.ResponseWriter, r *http.Request) {
+	rng, err := parseDateRangeQuery(r)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	series, err := h.analytics.Equity(r.Context(), r.PathValue("id"), rng)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, equitySeriesJSON{
+		RangeReturnBasis: series.RangeReturnBasis,
+		Rows:             equityRowsFromAligned(series.Rows, series.Points),
+	})
+}
+
+func (h *handler) stats(w http.ResponseWriter, r *http.Request) {
+	rng, err := parseDateRangeQuery(r)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	result, err := h.analytics.Stats(r.Context(), r.PathValue("id"), rng)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, statsJSON{
+		Performance: toPerformanceJSON(result.Performance),
+		TradeStats:  toTradeStatsJSON(result.TradeStats),
+	})
+}
+
+func (h *handler) overview(w http.ResponseWriter, r *http.Request) {
+	mode := core.ModeLive
+	if raw := strings.TrimSpace(r.URL.Query().Get("mode")); raw != "" {
+		mode = core.Mode(strings.ToLower(raw))
+		if !mode.Valid() {
+			h.writeError(w, r, fieldError("mode", "mode must be live or backtest"))
+			return
+		}
+	}
+	rng, err := parseDateRangeQuery(r)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	result, err := h.analytics.Overview(r.Context(), mode, rng)
+	if err != nil {
+		h.writeError(w, r, err)
+		return
+	}
+	var sessionCache lastSessionCache
+	trackers := make([]overviewTrackerJSON, 0, len(result.Trackers))
+	for _, ot := range result.Trackers {
+		expected := h.expectedLastSessionFor(r.Context(), ot.Tracker, &sessionCache)
+		base := trackerSummaryFromAnalytics(ot.Summary, expected)
+		status := overviewStatusActive
+		if base.Stale {
+			status = overviewStatusStale
+		}
+		trackers = append(trackers, overviewTrackerJSON{
+			trackerSummaryJSON: base,
+			Status:             status,
+			Cash:               moneyPtr(ot.Summary.LatestCash),
+		})
+	}
+	writeJSON(w, http.StatusOK, overviewJSON{
+		Mode:          result.Mode,
+		Performance:   toPerformanceJSON(result.Combined.Performance),
+		TradeStats:    toTradeStatsJSON(result.Combined.TradeStats),
+		OpenLots:      result.Combined.OpenLotCount,
+		OpenPositions: openPositionsToJSON(result.Combined.OpenPositions),
+		EquitySeries:  combinedEquityRowsJSON(result.Combined.CombinedRows, result.Range),
+		Trackers:      trackers,
+	})
 }

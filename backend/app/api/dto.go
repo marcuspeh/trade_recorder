@@ -98,8 +98,12 @@ type trackerJSON struct {
 
 type trackerDetailJSON struct {
 	trackerJSON
-	Cash   *json.Number `json:"cash"`
-	Equity *json.Number `json:"equity"`
+	Cash        *json.Number `json:"cash"`
+	Equity      *json.Number `json:"equity"`
+	TWR         *json.Number `json:"twr"`
+	OpenLots    int          `json:"open_lots"`
+	RealizedPnL json.Number  `json:"realized_pnl"`
+	WinRate     *json.Number `json:"win_rate"`
 }
 
 type trackerSummaryJSON struct {
@@ -108,6 +112,7 @@ type trackerSummaryJSON struct {
 	TWR         *json.Number `json:"twr"`
 	OpenLots    int          `json:"open_lots"`
 	RealizedPnL json.Number  `json:"realized_pnl"`
+	WinRate     *json.Number `json:"win_rate"`
 }
 
 type trackersListJSON struct {

@@ -255,6 +255,47 @@ func TestDailyCloseGetRangeEmptySymbols(t *testing.T) {
 	}
 }
 
+func TestDailyCloseLatestBySymbols(t *testing.T) {
+	db, mock := newMock(t)
+	wantSQL := "SELECT dc.symbol, dc.trade_date, dc.`close`, dc.fetched_at " +
+		"FROM daily_closes dc JOIN (SELECT symbol, MAX(trade_date) AS trade_date " +
+		"FROM daily_closes WHERE symbol IN (?, ?) " +
+		"GROUP BY symbol) latest ON latest.symbol = dc.symbol AND latest.trade_date = dc.trade_date " +
+		"ORDER BY dc.symbol ASC"
+	fetched := utc(2026, 1, 6, 2, 0, 0, 0)
+	rows := rowsFor("symbol, trade_date, `close`, fetched_at")
+	rows.AddRow("AAPL", "2026-01-05", "151.250000", fetched)
+	rows.AddRow("MSFT", "2026-01-05", "400.000000", fetched)
+	mock.ExpectQuery(quote(wantSQL)).
+		WithArgs("AAPL", "MSFT").
+		WillReturnRows(rows)
+
+	got, err := NewDailyCloseRepo(db).LatestBySymbols(context.Background(), []string{"AAPL", "MSFT"})
+	if err != nil {
+		t.Fatalf("LatestBySymbols: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len = %d, want 2", len(got))
+	}
+	if got[0].Symbol != "AAPL" || got[0].TradeDate != "2026-01-05" || !got[0].Close.Equal(dec(t, "151.25")) {
+		t.Errorf("latest[0] = %+v", got[0])
+	}
+	if got[1].Symbol != "MSFT" || got[1].TradeDate != "2026-01-05" || !got[1].Close.Equal(dec(t, "400")) {
+		t.Errorf("latest[1] = %+v", got[1])
+	}
+	if !got[0].FetchedAt.Equal(fetched) || got[0].FetchedAt.Location() != timeUTC() {
+		t.Errorf("FetchedAt = %v", got[0].FetchedAt)
+	}
+}
+
+func TestDailyCloseLatestBySymbolsEmpty(t *testing.T) {
+	db, _ := newMock(t)
+	got, err := NewDailyCloseRepo(db).LatestBySymbols(context.Background(), nil)
+	if err != nil || got == nil || len(got) != 0 {
+		t.Errorf("LatestBySymbols(nil) = %#v, %v; want non-nil empty, nil", got, err)
+	}
+}
+
 func TestDailyCloseUpsertBatch(t *testing.T) {
 	db, mock := newMock(t)
 	fetched := utc(2026, 1, 6, 2, 0, 0, 0)

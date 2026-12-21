@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/marcuspeh/trade_recorder/backend/app/api"
+	"github.com/marcuspeh/trade_recorder/backend/app/clients"
 	"github.com/marcuspeh/trade_recorder/backend/app/core"
 	"github.com/marcuspeh/trade_recorder/backend/app/database/models"
 	"github.com/marcuspeh/trade_recorder/backend/app/middleware"
@@ -146,6 +149,175 @@ func (f *fakeDaily) Set(trackerID string, rows ...core.DailyRow) {
 	f.rows[trackerID] = append([]core.DailyRow(nil), rows...)
 }
 
+// --- analytics test fakes ---
+
+type testCalendar struct {
+	mu       sync.Mutex
+	sessions map[core.Date]clients.Session
+	err      error
+	calls    int
+}
+
+func newTestCalendar() *testCalendar {
+	return &testCalendar{sessions: make(map[core.Date]clients.Session)}
+}
+
+func (c *testCalendar) SetSession(date core.Date, sess clients.Session) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sessions[date] = sess
+}
+
+func (c *testCalendar) SetErr(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.err = err
+}
+
+func (c *testCalendar) Calls() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.calls
+}
+
+func (c *testCalendar) EnsureSessions(_ context.Context, from, to core.Date) ([]clients.Session, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.calls++
+	if c.err != nil {
+		return nil, c.err
+	}
+	if !from.Valid() || !to.Valid() {
+		return nil, fmt.Errorf("testCalendar: invalid range %q..%q", from, to)
+	}
+	if from > to {
+		return []clients.Session{}, nil
+	}
+	start, err := time.Parse(core.DateLayout, string(from))
+	if err != nil {
+		return nil, err
+	}
+	end, err := time.Parse(core.DateLayout, string(to))
+	if err != nil {
+		return nil, err
+	}
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		loc = time.UTC
+	}
+	out := make([]clients.Session, 0)
+	for t := start; !t.After(end); t = t.AddDate(0, 0, 1) {
+		d := core.Date(t.Format(core.DateLayout))
+		if sess, ok := c.sessions[d]; ok {
+			out = append(out, sess)
+			continue
+		}
+		if t.Weekday() == time.Saturday || t.Weekday() == time.Sunday {
+			out = append(out, clients.Session{Date: d, Status: "weekend"})
+			continue
+		}
+		closeUTC := time.Date(t.Year(), t.Month(), t.Day(), 16, 0, 0, 0, loc).UTC()
+		out = append(out, clients.Session{
+			Date:            d,
+			Status:          "regular",
+			IsTradingDay:    true,
+			SessionCloseUTC: &closeUTC,
+		})
+	}
+	return out, nil
+}
+
+type fakeMarks struct {
+	mu    sync.Mutex
+	marks map[string]core.Mark
+}
+
+func newFakeMarks() *fakeMarks {
+	return &fakeMarks{marks: make(map[string]core.Mark)}
+}
+
+func (f *fakeMarks) Set(symbol string, mark core.Mark) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.marks[strings.ToUpper(strings.TrimSpace(symbol))] = mark
+}
+
+func (f *fakeMarks) latest(symbols []string) map[string]core.Mark {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]core.Mark, len(symbols))
+	for _, sym := range symbols {
+		key := strings.ToUpper(strings.TrimSpace(sym))
+		if mark, ok := f.marks[key]; ok {
+			out[key] = mark
+		}
+	}
+	return out
+}
+
+type testAnalyticsStore struct {
+	store *memstore.Store
+	daily *fakeDaily
+	marks *fakeMarks
+}
+
+func (s *testAnalyticsStore) GetTrackerByID(ctx context.Context, id string) (*core.Tracker, error) {
+	return s.store.GetTrackerByID(ctx, id)
+}
+
+func (s *testAnalyticsStore) ListTrackers(ctx context.Context, filter services.TrackerFilter) ([]core.Tracker, error) {
+	return s.store.ListTrackers(ctx, filter)
+}
+
+func (s *testAnalyticsStore) ListEntriesByTracker(ctx context.Context, trackerID string) ([]core.Entry, error) {
+	return s.store.ListEntriesByTracker(ctx, trackerID, services.EntryFilter{})
+}
+
+func (s *testAnalyticsStore) ListExitsByTracker(ctx context.Context, trackerID string) ([]core.Exit, error) {
+	entries, err := s.store.ListEntriesByTracker(ctx, trackerID, services.EntryFilter{})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Exit, 0)
+	for _, e := range entries {
+		exits, err := s.store.ListActiveExitsByEntry(ctx, e.ID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, exits...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if !out[i].ExitTime.Equal(out[j].ExitTime) {
+			return out[i].ExitTime.Before(out[j].ExitTime)
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out, nil
+}
+
+func (s *testAnalyticsStore) ListDailyRows(ctx context.Context, trackerID string) ([]core.DailyRow, error) {
+	return s.daily.List(ctx, trackerID)
+}
+
+func (s *testAnalyticsStore) ListHistoryByEntries(ctx context.Context, entryIDs []string) ([]core.EntrySLTPHistory, error) {
+	out := make([]core.EntrySLTPHistory, 0)
+	for _, id := range entryIDs {
+		hs, err := s.store.ListHistoryByEntry(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, hs...)
+	}
+	return out, nil
+}
+
+func (s *testAnalyticsStore) LatestMarks(_ context.Context, symbols []string) (map[string]core.Mark, error) {
+	return s.marks.latest(symbols), nil
+}
+
 type fakePinger struct {
 	mu    sync.Mutex
 	err   error
@@ -174,14 +346,17 @@ func (p *fakePinger) Calls() int {
 // --- test environment ---
 
 type testEnv struct {
-	t      *testing.T
-	now    time.Time
-	store  *memstore.Store
-	svc    *services.LedgerService
-	daily  *fakeDaily
-	pinger *fakePinger
-	idem   *memIdemStore
-	router http.Handler
+	t         *testing.T
+	now       time.Time
+	store     *memstore.Store
+	svc       *services.LedgerService
+	daily     *fakeDaily
+	marks     *fakeMarks
+	calendar  *testCalendar
+	analytics *services.AnalyticsService
+	pinger    *fakePinger
+	idem      *memIdemStore
+	router    http.Handler
 }
 
 type testEnvOption func(*api.Deps)
@@ -204,10 +379,19 @@ func newTestEnv(t *testing.T, opts ...testEnvOption) *testEnv {
 		Now:    func() time.Time { return env.now },
 		Logger: discardLogger(),
 	})
+	env.marks = newFakeMarks()
+	env.calendar = newTestCalendar()
+	env.analytics = services.NewAnalyticsService(&testAnalyticsStore{
+		store: env.store,
+		daily: env.daily,
+		marks: env.marks,
+	}, services.AnalyticsServiceConfig{
+		Calendar: env.calendar,
+		Logger:   discardLogger(),
+	})
 	deps := api.Deps{
 		Service:     env.svc,
-		Store:       env.store,
-		Daily:       env.daily,
+		Analytics:   env.analytics,
 		DB:          env.pinger,
 		Logger:      discardLogger(),
 		Idempotency: env.idem,

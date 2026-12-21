@@ -240,10 +240,13 @@ func newMySQLEnv(t *testing.T, opts ...mysqlEnvOption) *mysqlEnv {
 		Logger:  discardLogger(),
 	})
 	idem := middleware.NewRepoIdempotencyStore(repositories.NewIdempotencyRepo(db))
+	analytics := services.NewAnalyticsService(services.NewSQLAnalyticsStore(db), services.AnalyticsServiceConfig{
+		Calendar: newTestCalendar(),
+		Logger:   discardLogger(),
+	})
 	router := api.NewRouter(api.Deps{
 		Service:     ledger,
-		Store:       store,
-		Daily:       api.NewSQLDailyReader(db),
+		Analytics:   analytics,
 		LastSession: cfg.lastSession,
 		DB:          db,
 		Logger:      discardLogger(),

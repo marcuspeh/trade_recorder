@@ -628,6 +628,87 @@ func parseExitPatch(m bodyMap) (services.ExitPatch, error) {
 	return p, nil
 }
 
+// --- analytics read-request parsing ---
+
+// parseDateValue parses a date-range query value for the analytics endpoints.
+// It accepts either a YYYY-MM-DD calendar date (used as-is) or an RFC3339
+// timestamp, whose America/New_York calendar date is used. Empty input returns
+// the zero Date.
+func parseDateValue(raw, field string) (core.Date, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	if d := core.Date(s); d.Valid() {
+		return d, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return core.Date(t.In(services.NewYorkLocation()).Format(core.DateLayout)), nil
+	}
+	return "", fieldError(field, "%s must be a YYYY-MM-DD date or RFC3339 timestamp", field)
+}
+
+func parseDateQuery(r *http.Request, name string) (core.Date, error) {
+	return parseDateValue(r.URL.Query().Get(name), name)
+}
+
+func parseDateRangeQuery(r *http.Request) (core.DateRange, error) {
+	from, err := parseDateQuery(r, "from")
+	if err != nil {
+		return core.DateRange{}, err
+	}
+	to, err := parseDateQuery(r, "to")
+	if err != nil {
+		return core.DateRange{}, err
+	}
+	if from != "" && to != "" && from > to {
+		return core.DateRange{}, fieldError("to", "to must be on or after from")
+	}
+	return core.DateRange{From: from, To: to}, nil
+}
+
+func parseTradeFilter(r *http.Request) (services.TradeFilter, error) {
+	var filter services.TradeFilter
+	q := r.URL.Query()
+	if raw := strings.TrimSpace(q.Get("symbol")); raw != "" {
+		filter.Symbol = strings.ToUpper(raw)
+	}
+	if raw := strings.TrimSpace(q.Get("side")); raw != "" {
+		side := core.Side(strings.ToUpper(raw))
+		if !side.Valid() {
+			return filter, fieldError("side", "side must be LONG or SHORT")
+		}
+		filter.Side = side
+	}
+	if raw := strings.TrimSpace(q.Get("reason")); raw != "" {
+		reason := core.ExitReason(strings.ToUpper(raw))
+		if !reason.Valid() {
+			return filter, fieldError("reason", "reason must be SL, TP, MANUAL or UNKNOWN")
+		}
+		filter.Reason = reason
+	}
+	if raw := strings.TrimSpace(q.Get("status")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.ToUpper(strings.TrimSpace(part))
+			if p == "" {
+				continue
+			}
+			st := core.EntryStatus(p)
+			if !st.Valid() {
+				return filter, fieldError("status", "status must be CLOSED, OPEN or PARTIALLY_CLOSED")
+			}
+			filter.Statuses = append(filter.Statuses, st)
+		}
+	}
+	rng, err := parseDateRangeQuery(r)
+	if err != nil {
+		return filter, err
+	}
+	filter.From = rng.From
+	filter.To = rng.To
+	return filter, nil
+}
+
 // --- cash flow requests ---
 
 var cashFlowCreateFields = []string{"type", "amount", "occurred_at", "note", "symbol", "external_id"}

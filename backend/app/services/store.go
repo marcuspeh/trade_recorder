@@ -345,6 +345,13 @@ func loadNewYork() *time.Location {
 	return newYorkLoc
 }
 
+// NewYorkLocation returns the cached America/New_York location (falling back
+// to UTC only if zoneinfo is unavailable), for converting timestamps to the
+// New York calendar date used by date-only values and range filters.
+func NewYorkLocation() *time.Location {
+	return loadNewYork()
+}
+
 // DefaultEffectiveDate returns the America/New_York calendar date of ts.
 // It is the M1-09 placeholder for design §6.1: it does not yet account for
 // trading days/session close (weekends and after-hours events are not moved to

@@ -278,6 +278,49 @@ func (r *DailyCloseRepo) GetRange(ctx context.Context, symbols []string, from, t
 	return out, nil
 }
 
+// LatestBySymbols returns the most recent cached close for each requested
+// symbol (the row with the maximum trade_date per symbol), ordered by symbol
+// ASC. An empty symbols slice returns an empty result without querying.
+// latestDailyClosesSQLPrefix and latestDailyClosesSQLSuffix build the
+// LatestBySymbols query; the symbol placeholder list is spliced between them.
+const (
+	latestDailyClosesSQLPrefix = "SELECT dc.symbol, dc.trade_date, dc.`close`, dc.fetched_at " +
+		"FROM daily_closes dc JOIN (SELECT symbol, MAX(trade_date) AS trade_date " +
+		"FROM daily_closes WHERE symbol IN "
+	latestDailyClosesSQLSuffix = " GROUP BY symbol) latest ON latest.symbol = dc.symbol AND latest.trade_date = dc.trade_date " +
+		"ORDER BY dc.symbol ASC"
+)
+
+func (r *DailyCloseRepo) LatestBySymbols(ctx context.Context, symbols []string) ([]models.DailyClose, error) {
+	if len(symbols) == 0 {
+		return []models.DailyClose{}, nil
+	}
+	query := latestDailyClosesSQLPrefix + placeholders(len(symbols)) + latestDailyClosesSQLSuffix
+	args := make([]any, len(symbols))
+	for i, s := range symbols {
+		args[i] = s
+	}
+
+	rows, err := r.q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("daily_closes: latest: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]models.DailyClose, 0, len(symbols))
+	for rows.Next() {
+		c, err := scanDailyClose(rows)
+		if err != nil {
+			return nil, fmt.Errorf("daily_closes: scan: %w", err)
+		}
+		out = append(out, *c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("daily_closes: latest: %w", err)
+	}
+	return out, nil
+}
+
 // UpsertBatch inserts or updates cached closes in one multi-row statement,
 // keyed by (symbol, trade_date). FetchedAt falls back to the database clock
 // when zero.
