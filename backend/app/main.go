@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/marcuspeh/trade_recorder/backend/app/api"
+	"github.com/marcuspeh/trade_recorder/backend/app/clients"
 	"github.com/marcuspeh/trade_recorder/backend/app/config"
 	"github.com/marcuspeh/trade_recorder/backend/app/database"
 	"github.com/marcuspeh/trade_recorder/backend/app/database/repositories"
@@ -59,10 +60,24 @@ func run() error {
 	ledger := services.NewLedgerService(store, services.Config{Logger: logger})
 	idempotencyStore := middleware.NewRepoIdempotencyStore(repositories.NewIdempotencyRepo(db))
 
+	mds := clients.NewMDSSource(settings.MarketDataURL)
+	valuation, market := services.NewCachedValuationService(db, mds, services.ValuationServiceConfig{Logger: logger})
+	scheduler, err := services.NewValuationScheduler(services.ValuationSchedulerConfig{
+		Valuator:      valuation,
+		Calendar:      market,
+		ValuationTime: settings.ValuationTime,
+		RetryInterval: settings.RetryInterval,
+		Logger:        logger,
+	})
+	if err != nil {
+		return fmt.Errorf("configure valuation scheduler: %w", err)
+	}
+
 	router := api.NewRouter(api.Deps{
 		Service:     ledger,
 		Store:       store,
 		Daily:       api.NewSQLDailyReader(db),
+		LastSession: valuation,
 		DB:          db,
 		Logger:      logger,
 		Idempotency: idempotencyStore,
@@ -86,6 +101,22 @@ func run() error {
 	go func() {
 		serveErr <- srv.Serve(ln)
 	}()
+
+	schedulerDone := make(chan struct{})
+	go func() {
+		defer close(schedulerDone)
+		scheduler.Run(ctx)
+	}()
+	// Stop the scheduler and wait for any in-flight job before the deferred
+	// db.Close and logging shutdown run (defers are LIFO).
+	defer func() {
+		scheduler.Stop()
+		select {
+		case <-schedulerDone:
+		case <-time.After(shutdownTimeout):
+			logger.Warn("valuation scheduler did not stop before shutdown timeout")
+		}
+	}()
 	logger.Info("trade tracker started", "addr", ln.Addr().String())
 
 	select {
@@ -98,6 +129,7 @@ func run() error {
 		logger.Info("shutdown signal received")
 	}
 
+	scheduler.Stop()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {

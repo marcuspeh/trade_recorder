@@ -145,9 +145,10 @@ func NewValuationService(store ValuationStore, cfg ValuationServiceConfig) *Valu
 
 // NewCachedValuationService is the production construction helper: it wires
 // the SQL store adapter and a clients.CachedSource over db and source (using
-// cfg.Now/cfg.Logger for the cache clock/logger as well). Main/scheduler
-// wiring is deferred to M2-05/M2-08.
-func NewCachedValuationService(db repositories.DB, source clients.PriceSource, cfg ValuationServiceConfig) *ValuationService {
+// cfg.Now/cfg.Logger for the cache clock/logger as well). It returns both the
+// service and the cached source so main can share the same market cache with
+// the scheduler's trading-day check.
+func NewCachedValuationService(db repositories.DB, source clients.PriceSource, cfg ValuationServiceConfig) (*ValuationService, *clients.CachedSource) {
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -166,7 +167,7 @@ func NewCachedValuationService(db repositories.DB, source clients.PriceSource, c
 	cfg.Market = cached
 	cfg.Now = now
 	cfg.Logger = logger
-	return NewValuationService(NewSQLValuationStore(db), cfg)
+	return NewValuationService(NewSQLValuationStore(db), cfg), cached
 }
 
 // LastCompletedSession implements the API stale-indicator provider by
@@ -953,11 +954,47 @@ func (c *memoryCalendar) NextTradingDay(date core.Date) (core.Date, bool) {
 // Per-tracker failures are logged and collected; Backfill continues with the
 // remaining trackers and returns the joined errors (nil when all succeeded).
 // A failed tracker keeps its dirty marker (when it had one) or stays behind
-// horizon, so the next startup/retry run picks it up again.
+// horizon, so the next startup/retry sweep picks it up again.
 func (s *ValuationService) Backfill(ctx context.Context) error {
+	return s.recoverTrackers(ctx, "backfill", true, true)
+}
+
+// DrainDirty is the periodic retry sweep (design §6.4, §6.6). It recomputes:
+//   - every tracker with a non-null valuation_dirty_from, regardless of mode
+//     or archived state (a committed mutation on an archived tracker still
+//     leaves a marker that must be cleared), and
+//   - when allowCleanLive is true, every non-archived live tracker whose
+//     stored series is behind its expected horizon. This retries clean live
+//     trackers whose daily recompute failed (including days skipped because
+//     the calendar was unavailable during the daily tick) and clean
+//     behind-horizon live trackers whose startup Backfill failed.
+//
+// Clean backtest trackers are never selected by the retry sweep: checking
+// their horizon requires loading the full ledger and calendar windows, which
+// is too expensive for a 15-minute tick; startup Backfill still covers them.
+// The scheduler passes allowCleanLive=false before VALUATION_TIME in New York
+// so retry ticks between the 16:00 session close and the daily job do not
+// pre-empt the daily recompute (which runs once the session is finalized).
+// Dirty trackers are always recomputed regardless of allowCleanLive.
+//
+// Clean, up-to-date trackers (and archived trackers without a dirty marker)
+// are skipped, so an idle tick is a no-op. Per-tracker failures are logged and
+// collected; a failed tracker remains dirty or behind horizon so the next
+// retry tick picks it up again, and the joined errors are returned (nil when
+// all succeeded).
+func (s *ValuationService) DrainDirty(ctx context.Context, allowCleanLive bool) error {
+	return s.recoverTrackers(ctx, "retry sweep", allowCleanLive, false)
+}
+
+// recoverTrackers recomputes dirty trackers (any mode/archived) and
+// eligible non-archived behind-horizon trackers, shared by startup Backfill
+// and the periodic retry sweep. allowCleanLive gates behind-horizon clean
+// live trackers; includeBehindBacktest gates behind-horizon clean backtest
+// trackers (Backfill only).
+func (s *ValuationService) recoverTrackers(ctx context.Context, job string, allowCleanLive, includeBehindBacktest bool) error {
 	trackers, err := s.store.ListTrackers(ctx, TrackerFilter{})
 	if err != nil {
-		return fmt.Errorf("valuation: backfill: list trackers: %w", err)
+		return fmt.Errorf("valuation: %s: list trackers: %w", job, err)
 	}
 	now := s.now()
 
@@ -977,36 +1014,145 @@ func (s *ValuationService) Backfill(ctx context.Context) error {
 		return liveHorizon, liveErr
 	}
 
-	var errs []error
+	var (
+		errs       []error
+		dirty      int
+		behind     int
+		recomputed int
+		liveFailed bool
+	)
+	// ensureLive resolves the shared live horizon at most once. On failure it
+	// logs and records a single shared error and skips the remaining clean
+	// live horizon checks instead of repeating the failure per tracker.
+	ensureLive := func() bool {
+		if liveResolved {
+			return !liveFailed
+		}
+		if _, err := resolveLive(); err != nil {
+			liveFailed = true
+			s.logger.Warn("valuation: "+job+" live horizon unavailable; skipping behind-horizon live trackers; retained for retry",
+				"err", err)
+			errs = append(errs, fmt.Errorf("resolve live horizon: %w", err))
+			return false
+		}
+		return true
+	}
+
 	for i := range trackers {
 		t := &trackers[i]
 		reason := ""
 		if t.ValuationDirtyFrom != nil {
 			reason = "dirty"
+			dirty++
 		} else {
-			behind, err := s.behindHorizon(ctx, t, resolveLive)
+			if t.Archived {
+				continue
+			}
+			switch t.Mode {
+			case core.ModeLive:
+				if !allowCleanLive {
+					continue
+				}
+				if !ensureLive() {
+					continue
+				}
+			case core.ModeBacktest:
+				if !includeBehindBacktest {
+					continue
+				}
+			}
+			isBehind, err := s.behindHorizon(ctx, t, resolveLive)
 			if err != nil {
-				s.logger.Warn("valuation: backfill horizon check failed; retaining tracker for retry",
+				s.logger.Warn("valuation: "+job+" horizon check failed; tracker retained for retry",
 					"tracker_id", t.ID, "err", err)
 				errs = append(errs, fmt.Errorf("tracker %s: %w", t.ID, err))
 				continue
 			}
-			if !behind {
+			if !isBehind {
 				continue
 			}
 			reason = "behind_horizon"
+			behind++
 		}
 		if err := s.Recompute(ctx, t.ID); err != nil {
-			s.logger.Warn("valuation: backfill recompute failed; retaining tracker for retry",
+			s.logger.Warn("valuation: "+job+" recompute failed; tracker retained for retry",
 				"tracker_id", t.ID, "reason", reason, "err", err)
 			errs = append(errs, fmt.Errorf("tracker %s: %w", t.ID, err))
 			continue
 		}
-		s.logger.Info("valuation: backfill recomputed tracker", "tracker_id", t.ID, "reason", reason)
+		s.logger.Info("valuation: "+job+" recomputed tracker", "tracker_id", t.ID, "reason", reason)
+		recomputed++
 	}
 	if len(errs) > 0 {
+		s.logger.Warn("valuation: "+job+" finished with failures; trackers retained for retry",
+			"trackers", len(trackers), "dirty", dirty, "behind_horizon", behind,
+			"recomputed", recomputed, "failed", len(errs))
 		return errors.Join(errs...)
 	}
+	s.logger.Info("valuation: "+job+" completed",
+		"trackers", len(trackers), "dirty", dirty, "behind_horizon", behind,
+		"recomputed", recomputed, "failed", 0)
+	return nil
+}
+
+// --- scheduler jobs ---
+
+// DailyRecompute performs the daily valuation pass (design §6.6): every
+// non-archived live tracker is recomputed (ensuring calendar/marks and
+// extending the series through the latest completed session), and every
+// non-archived backtest tracker with a non-null dirty marker is recomputed.
+// Clean backtest trackers and all archived trackers are skipped; an archived
+// tracker's dirty marker is left for DrainDirty, which drains any dirty
+// tracker including archived ones. A clean live tracker that fails here has
+// no dirty marker, but its series remains behind horizon so DrainDirty's
+// behind-horizon sweep retries it on the next retry tick. Recompute performs
+// a full rebuild when the tracker has no dirty marker, which yields the same
+// series as rebuilding from the first missing date because cumulative state
+// is rebuilt from the first valuation date.
+//
+// Per-tracker failures are logged and collected; the remaining trackers are
+// still processed and the joined errors are returned (nil when all
+// succeeded). A failed tracker remains dirty or behind horizon for retry.
+func (s *ValuationService) DailyRecompute(ctx context.Context) error {
+	trackers, err := s.store.ListTrackers(ctx, TrackerFilter{})
+	if err != nil {
+		return fmt.Errorf("valuation: daily recompute: list trackers: %w", err)
+	}
+	var (
+		errs       []error
+		recomputed int
+	)
+	for i := range trackers {
+		t := &trackers[i]
+		if t.Archived {
+			continue
+		}
+		switch t.Mode {
+		case core.ModeLive:
+		case core.ModeBacktest:
+			if t.ValuationDirtyFrom == nil {
+				continue
+			}
+		default:
+			s.logger.Warn("valuation: daily recompute: skipping unknown tracker mode",
+				"tracker_id", t.ID, "mode", t.Mode)
+			continue
+		}
+		if err := s.Recompute(ctx, t.ID); err != nil {
+			s.logger.Warn("valuation: daily recompute failed; tracker retained for retry",
+				"tracker_id", t.ID, "mode", t.Mode, "dirty", t.ValuationDirtyFrom != nil, "err", err)
+			errs = append(errs, fmt.Errorf("tracker %s: %w", t.ID, err))
+			continue
+		}
+		recomputed++
+	}
+	if len(errs) > 0 {
+		s.logger.Warn("valuation: daily recompute finished with failures; trackers retained for retry",
+			"trackers", len(trackers), "recomputed", recomputed, "failed", len(errs))
+		return errors.Join(errs...)
+	}
+	s.logger.Info("valuation: daily recompute completed",
+		"trackers", len(trackers), "recomputed", recomputed, "failed", 0)
 	return nil
 }
 
@@ -1207,4 +1353,8 @@ func latestEventTimestamp(entries []core.Entry, exits []core.Exit, flows []core.
 	return latest, have
 }
 
-var _ ValuationTrigger = (*ValuationService)(nil)
+var (
+	_ ValuationTrigger  = (*ValuationService)(nil)
+	_ SchedulerValuator = (*ValuationService)(nil)
+	_ SchedulerCalendar = (*clients.CachedSource)(nil)
+)
