@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type {
+  CashFlow,
   EquityRow,
   OpenPosition,
   PerformanceMetrics,
@@ -263,6 +264,7 @@ interface TrackerApiOptions {
   equity?: EquityRow[];
   stats?: StatsResponse;
   trades?: Trade[];
+  cashFlows?: CashFlow[];
 }
 
 function analyticsResponse(
@@ -286,6 +288,9 @@ function analyticsResponse(
   }
   if (path === "/v1/trackers/t1/trades") {
     return { data: { trades: options.trades ?? [] } };
+  }
+  if (path === "/v1/trackers/t1/cash-flows") {
+    return { data: { cash_flows: options.cashFlows ?? [] } };
   }
   return { data: {} };
 }
@@ -815,11 +820,17 @@ describe("TrackerDetailPage", () => {
     expect(urls).toContain("/v1/trackers/t1/stats");
 
     fireEvent.click(ledgerTab);
-    await screen.findByText("The cash ledger tab will be added in M4-07.");
+    await screen.findByText("No cash flows yet.");
     expect(ledgerTab).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/trackers/t1?tab=ledger",
     );
+    expect(
+      mockRequests.map((request) => request.url),
+    ).toContain("/v1/trackers/t1/cash-flows");
+    expect(
+      screen.getByRole("button", { name: "Add cash flow" }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
 
     fireEvent.click(auditTab);

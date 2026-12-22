@@ -17,6 +17,7 @@ import {
 } from "../components/Badges";
 import { DrawdownChart } from "../components/charts/DrawdownChart";
 import { EquityChart } from "../components/charts/EquityChart";
+import { CashLedgerTab } from "../components/CashLedgerTab";
 import { MonthlyReturnsGrid } from "../components/charts/MonthlyReturnsGrid";
 import { ErrorBanner } from "../components/ErrorBanner";
 import {
@@ -49,7 +50,7 @@ import { warningMessage } from "../utils/validation";
 // Detail page route: /trackers/:id with URL-driven tabs (?tab=positions).
 // The default "positions" tab carries the performance analytics (equity,
 // drawdown, metrics tiles, monthly returns) plus the open positions table.
-// Ledger/audit are placeholders filled by M4-07..M4-09.
+// Audit is a placeholder filled by M4-09.
 
 type DetailTab = "positions" | "trades" | "ledger" | "audit";
 
@@ -60,8 +61,7 @@ const TABS: readonly { value: DetailTab; label: string }[] = [
   { value: "audit", label: "Audit" },
 ];
 
-const TAB_PLACEHOLDERS: Record<"ledger" | "audit", string> = {
-  ledger: "The cash ledger tab will be added in M4-07.",
+const TAB_PLACEHOLDERS: Record<"audit", string> = {
   audit: "The audit tab will be added in M4-09.",
 };
 
@@ -919,7 +919,7 @@ function PositionsTab({ trackerId }: { trackerId: string }): ReactElement {
 function TabPlaceholder({
   tab,
 }: {
-  tab: "ledger" | "audit";
+  tab: "audit";
 }): ReactElement {
   return (
     <div
@@ -1025,6 +1025,8 @@ export function TrackerDetailPage(): ReactElement {
             <PositionsTab trackerId={tracker.id} />
           ) : tab === "trades" ? (
             <TradesTab trackerId={tracker.id} />
+          ) : tab === "ledger" ? (
+            <CashLedgerTab trackerId={tracker.id} />
           ) : (
             <TabPlaceholder tab={tab} />
           )}
