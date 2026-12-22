@@ -10,6 +10,7 @@ import {
   roundDecimal6,
   validateCashFlowCreate,
   validateCashFlowPatch,
+  validateDateRange,
   validateEntryCreate,
   validateEntryPatch,
   validateExitCreate,
@@ -961,6 +962,34 @@ describe("validateTrackerPatch", () => {
     });
     expect(bad.valid).toBe(false);
     expect(bad.errors.archived).toBe("Archived must be true or false");
+  });
+});
+
+describe("validateDateRange", () => {
+  it("allows blank, single-sided and ordered ranges", () => {
+    expect(validateDateRange("", "")).toEqual({});
+    expect(validateDateRange("2026-01-01", "")).toEqual({});
+    expect(validateDateRange("", "2026-01-31")).toEqual({});
+    expect(validateDateRange("2026-01-01", "2026-01-01")).toEqual({});
+    expect(validateDateRange("2026-01-01", "2026-01-31")).toEqual({});
+  });
+
+  it("rejects inverted ranges on the to-date field", () => {
+    expect(validateDateRange("2026-02-01", "2026-01-01")).toEqual({
+      to: "To date must be on or after from date",
+    });
+  });
+
+  it("rejects malformed and impossible dates", () => {
+    expect(validateDateRange("01/02/2026", "")).toEqual({
+      from: "Enter a valid date",
+    });
+    expect(validateDateRange("", "2026-02-30")).toEqual({
+      to: "Enter a valid date",
+    });
+    expect(validateDateRange("2026-13-01", "2026-12-31")).toEqual({
+      from: "Enter a valid date",
+    });
   });
 });
 

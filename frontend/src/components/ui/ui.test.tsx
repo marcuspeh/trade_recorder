@@ -3,6 +3,7 @@ import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
 import { Button } from "./Button";
 import { Input, Select, Textarea } from "./Input";
+import { Drawer } from "./Drawer";
 import { Modal } from "./Modal";
 
 describe("Button", () => {
@@ -205,6 +206,106 @@ describe("Modal", () => {
     fireEvent.keyDown(second, { key: "Tab" });
     expect(close).toHaveFocus();
     expect(first).not.toHaveFocus();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.body.style.overflow).toBe("");
+    expect(trigger).toHaveFocus();
+  });
+});
+
+describe("Drawer", () => {
+  it("renders nothing when closed", () => {
+    render(
+      <Drawer isOpen={false} onClose={() => {}} title="Trade details">
+        body
+      </Drawer>,
+    );
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.queryByText("body")).not.toBeInTheDocument();
+  });
+
+  it("renders an accessible dialog with title, description, content and footer", () => {
+    render(
+      <Drawer
+        isOpen
+        onClose={() => {}}
+        title="AAPL trade details"
+        description="Closed long trade"
+        footer={<Button>Done</Button>}
+      >
+        <p>Summary</p>
+      </Drawer>,
+    );
+    const dialog = screen.getByRole("dialog", { name: "AAPL trade details" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    expect(dialog).toHaveAccessibleDescription("Closed long trade");
+    expect(screen.getByText("Summary")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Done" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Close" })).toBeInTheDocument();
+  });
+
+  it("closes on Escape and backdrop click, not panel click", () => {
+    const onClose = vi.fn();
+    render(
+      <Drawer isOpen onClose={onClose} title="Trade details">
+        <button type="button">Inner</button>
+      </Drawer>,
+    );
+    const inner = screen.getByRole("button", { name: "Inner" });
+    inner.focus();
+    fireEvent.keyDown(inner, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText("Trade details"));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId("drawer-backdrop"));
+    expect(onClose).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(onClose).toHaveBeenCalledTimes(3);
+  });
+
+  it("moves focus into the drawer, traps Tab, locks scroll and restores focus on close", () => {
+    function Harness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open drawer
+          </button>
+          <Drawer
+            isOpen={open}
+            onClose={() => setOpen(false)}
+            title="Trade details"
+          >
+            <button type="button">First</button>
+            <button type="button">Second</button>
+          </Drawer>
+        </>
+      );
+    }
+    render(<Harness />);
+    const trigger = screen.getByRole("button", { name: "Open drawer" });
+    trigger.focus();
+    fireEvent.click(trigger);
+
+    const dialog = screen.getByRole("dialog", { name: "Trade details" });
+    expect(dialog).toHaveFocus();
+    expect(document.body.style.overflow).toBe("hidden");
+
+    const close = screen.getByRole("button", { name: "Close" });
+    const second = screen.getByRole("button", { name: "Second" });
+
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(close).toHaveFocus();
+
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true });
+    expect(second).toHaveFocus();
+
+    fireEvent.keyDown(second, { key: "Tab" });
+    expect(close).toHaveFocus();
 
     fireEvent.keyDown(document, { key: "Escape" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();

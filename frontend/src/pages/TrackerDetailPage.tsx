@@ -4,14 +4,17 @@ import { formatInTimeZone } from "date-fns-tz";
 import { toast } from "sonner";
 import { extractErrorMessage } from "../api/client";
 import type {
-  EntryStatus,
   JsonValue,
-  Mode,
   OpenPosition,
   PerformanceMetrics,
-  Side,
   TrackerDetail,
 } from "../api/types";
+import {
+  EntryStatusBadge,
+  ModeBadge,
+  Pill,
+  SideBadge,
+} from "../components/Badges";
 import { DrawdownChart } from "../components/charts/DrawdownChart";
 import { EquityChart } from "../components/charts/EquityChart";
 import { MonthlyReturnsGrid } from "../components/charts/MonthlyReturnsGrid";
@@ -20,6 +23,7 @@ import {
   ResponsiveTable,
   type ResponsiveTableColumn,
 } from "../components/ResponsiveTable";
+import { TradesTab } from "../components/TradesTab";
 import { Button } from "../components/ui/Button";
 import { usePatchTracker } from "../hooks/mutations";
 import { useEquity, usePositions, useStats, useTracker } from "../hooks/queries";
@@ -45,7 +49,7 @@ import { warningMessage } from "../utils/validation";
 // Detail page route: /trackers/:id with URL-driven tabs (?tab=positions).
 // The default "positions" tab carries the performance analytics (equity,
 // drawdown, metrics tiles, monthly returns) plus the open positions table.
-// Trades/ledger/audit are placeholders filled by M4-06..M4-09.
+// Ledger/audit are placeholders filled by M4-07..M4-09.
 
 type DetailTab = "positions" | "trades" | "ledger" | "audit";
 
@@ -56,8 +60,7 @@ const TABS: readonly { value: DetailTab; label: string }[] = [
   { value: "audit", label: "Audit" },
 ];
 
-const TAB_PLACEHOLDERS: Record<Exclude<DetailTab, "positions">, string> = {
-  trades: "The trades tab will be added in M4-06.",
+const TAB_PLACEHOLDERS: Record<"ledger" | "audit", string> = {
   ledger: "The cash ledger tab will be added in M4-07.",
   audit: "The audit tab will be added in M4-09.",
 };
@@ -79,60 +82,6 @@ function BackLink(): ReactElement {
 }
 
 // --- shared small display helpers (local variants of OverviewPage's) ---
-
-type PillTone = "info" | "positive" | "warning" | "neutral";
-
-const PILL_TONES: Record<PillTone, string> = {
-  info: "bg-blue-50 text-blue-700",
-  positive: "bg-emerald-50 text-emerald-700",
-  warning: "bg-amber-100 text-amber-800",
-  neutral: "bg-slate-100 text-slate-700",
-};
-
-function Pill({
-  tone,
-  title,
-  children,
-}: {
-  tone: PillTone;
-  title?: string;
-  children: ReactNode;
-}): ReactElement {
-  return (
-    <span
-      title={title}
-      className={cn(
-        "inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium",
-        PILL_TONES[tone],
-      )}
-    >
-      {children}
-    </span>
-  );
-}
-
-function ModeBadge({ mode }: { mode: Mode }): ReactElement {
-  return (
-    <Pill tone={mode === "live" ? "info" : "neutral"}>
-      {mode === "live" ? "Live" : "Backtest"}
-    </Pill>
-  );
-}
-
-function SideBadge({ side }: { side: Side }): ReactElement {
-  return (
-    <Pill tone={side === "LONG" ? "info" : "neutral"}>
-      {side === "LONG" ? "Long" : "Short"}
-    </Pill>
-  );
-}
-
-function EntryStatusBadge({ status }: { status: EntryStatus }): ReactElement {
-  if (status === "PARTIALLY_CLOSED") {
-    return <Pill tone="warning">Partially closed</Pill>;
-  }
-  return <Pill tone="neutral">{status === "OPEN" ? "Open" : "Closed"}</Pill>;
-}
 
 function LoadingPanel({ message }: { message: string }): ReactElement {
   return (
@@ -970,7 +919,7 @@ function PositionsTab({ trackerId }: { trackerId: string }): ReactElement {
 function TabPlaceholder({
   tab,
 }: {
-  tab: Exclude<DetailTab, "positions">;
+  tab: "ledger" | "audit";
 }): ReactElement {
   return (
     <div
@@ -1074,6 +1023,8 @@ export function TrackerDetailPage(): ReactElement {
         >
           {tab === "positions" ? (
             <PositionsTab trackerId={tracker.id} />
+          ) : tab === "trades" ? (
+            <TradesTab trackerId={tracker.id} />
           ) : (
             <TabPlaceholder tab={tab} />
           )}

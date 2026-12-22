@@ -8,6 +8,7 @@ import type {
   OpenPosition,
   PerformanceMetrics,
   StatsResponse,
+  Trade,
   TrackerDetail,
   TradeStats,
 } from "../api/types";
@@ -220,21 +221,59 @@ function makeOpenPosition(
   };
 }
 
+function makeTrade(overrides: Partial<Trade> = {}): Trade {
+  return {
+    entry_id: "e1",
+    tracker_id: "t1",
+    external_id: null,
+    order_ref: null,
+    symbol: "AAPL",
+    side: "LONG",
+    status: "CLOSED",
+    kind: "closed",
+    quantity: 10,
+    remaining_quantity: 0,
+    entry_price: 100,
+    entry_time: "2026-01-02T15:00:00Z",
+    entry_commission: 1,
+    exit_commission: 2,
+    total_commission: 3,
+    initial_sl: 90,
+    initial_tp: 120,
+    current_sl: 95,
+    current_tp: 120,
+    source: "manual",
+    notes: null,
+    tags: [],
+    exits: [],
+    history: [],
+    realized_pnl: 500,
+    realized_r: 2.5,
+    planned_rr: 3,
+    close_time: "2026-01-05T21:00:00Z",
+    close_date: "2026-01-05",
+    holding_duration_seconds: 183300,
+    ...overrides,
+  };
+}
+
 interface TrackerApiOptions {
   tracker?: TrackerDetail;
   positions?: OpenPosition[];
   equity?: EquityRow[];
   stats?: StatsResponse;
+  trades?: Trade[];
 }
 
 function analyticsResponse(
   url: string,
   options: TrackerApiOptions,
 ): { data: unknown } {
-  if (url === "/v1/trackers/t1/positions") {
+  const path = url.split("?")[0];
+  if (path === "/v1/trackers/t1/positions") {
     return { data: { positions: options.positions ?? [] } };
   }
-  if (url === "/v1/trackers/t1/equity") {
+  if (path === "/v1/trackers/t1/equity") {
     return {
       data: {
         range_return_basis: "full_history",
@@ -242,8 +281,11 @@ function analyticsResponse(
       },
     };
   }
-  if (url === "/v1/trackers/t1/stats") {
+  if (path === "/v1/trackers/t1/stats") {
     return { data: options.stats ?? makeStats() };
+  }
+  if (path === "/v1/trackers/t1/trades") {
+    return { data: { trades: options.trades ?? [] } };
   }
   return { data: {} };
 }
@@ -726,7 +768,10 @@ describe("TrackerDetailPage", () => {
   });
 
   it("switches tabs and supports deep links via ?tab=", async () => {
-    installTrackerApi({ positions: [makeOpenPosition()] });
+    installTrackerApi({
+      positions: [makeOpenPosition()],
+      trades: [makeTrade()],
+    });
     renderPage("/trackers/t1?tab=trades");
 
     await screen.findByRole("heading", { name: "Alpha Momentum" });
@@ -740,19 +785,19 @@ describe("TrackerDetailPage", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(
       "/trackers/t1?tab=trades",
     );
-    expect(
-      screen.getByText("The trades tab will be added in M4-06."),
-    ).toBeInTheDocument();
     expect(screen.getByRole("tabpanel")).toHaveAttribute(
       "id",
       "tracker-panel-trades",
     );
-    // Deep-linked non-positions tab does not fetch analytics yet.
-    expect(
-      mockRequests.some((request) =>
-        (request.url ?? "").startsWith("/v1/trackers/t1/"),
-      ),
-    ).toBe(false);
+    const tradesTable = await screen.findByRole("table", { name: "Trades" });
+    expect(within(tradesTable).getByText("AAPL")).toBeInTheDocument();
+    // Deep-linked trades tab fetches only the trades endpoint, not the
+    // positions-tab analytics.
+    const initialUrls = mockRequests.map((request) => request.url);
+    expect(initialUrls).toContain("/v1/trackers/t1/trades");
+    expect(initialUrls).not.toContain("/v1/trackers/t1/positions");
+    expect(initialUrls).not.toContain("/v1/trackers/t1/equity");
+    expect(initialUrls).not.toContain("/v1/trackers/t1/stats");
 
     fireEvent.click(positionsTab);
     await screen.findByRole("table", { name: "Open positions" });
@@ -762,7 +807,7 @@ describe("TrackerDetailPage", () => {
       "/trackers/t1?tab=positions",
     );
     expect(
-      screen.queryByText("The trades tab will be added in M4-06."),
+      screen.queryByRole("table", { name: "Trades" }),
     ).not.toBeInTheDocument();
     const urls = mockRequests.map((request) => request.url);
     expect(urls).toContain("/v1/trackers/t1/positions");

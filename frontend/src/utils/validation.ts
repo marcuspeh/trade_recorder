@@ -191,6 +191,47 @@ export function parseTimestampInput(
   return { ok: true, value: iso };
 }
 
+const DATE_ONLY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+function isValidCalendarDate(value: string): boolean {
+  if (!DATE_ONLY_PATTERN.test(value)) return false;
+  const [year, month, day] = value.split("-").map(Number);
+  const calendar = new Date(Date.UTC(year, month - 1, day));
+  return (
+    calendar.getUTCFullYear() === year &&
+    calendar.getUTCMonth() === month - 1 &&
+    calendar.getUTCDate() === day
+  );
+}
+
+/**
+ * Validate an optional date-only range (YYYY-MM-DD, as used by date filters).
+ * Blank bounds are allowed; non-blank bounds must be real calendar dates and
+ * the range must satisfy from <= to.
+ */
+export function validateDateRange(
+  from: string | null | undefined,
+  to: string | null | undefined,
+): FieldErrors {
+  const errors: FieldErrors = {};
+  const fromValue = (from ?? "").trim();
+  const toValue = (to ?? "").trim();
+  if (fromValue !== "" && !isValidCalendarDate(fromValue)) {
+    errors.from = "Enter a valid date";
+  }
+  if (toValue !== "" && !isValidCalendarDate(toValue)) {
+    errors.to = "Enter a valid date";
+  } else if (
+    errors.from === undefined &&
+    fromValue !== "" &&
+    toValue !== "" &&
+    fromValue > toValue
+  ) {
+    errors.to = "To date must be on or after from date";
+  }
+  return errors;
+}
+
 // --- warnings (mirror backend WarningCode) ---
 
 export const WARNING_MESSAGES: Record<WarningCode, string> = {
