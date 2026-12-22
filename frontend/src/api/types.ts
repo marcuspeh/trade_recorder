@@ -40,7 +40,8 @@ export type WarningCode =
   | "SL_BELOW_ENTRY"
   | "TP_ABOVE_ENTRY"
   | "MISSING_SL"
-  | "MISSING_TP";
+  | "MISSING_TP"
+  | "MISSING_MARK";
 
 export type RangeReturnBasis = "full_history" | "excludes_first_day_return";
 export type TradeKind = "open" | "closed";

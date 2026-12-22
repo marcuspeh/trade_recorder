@@ -171,6 +171,7 @@ describe("entryLevelWarnings / warningMessage", () => {
   it("maps warning codes to messages", () => {
     expect(warningMessage("SL_ABOVE_ENTRY")).toMatch(/Stop loss/);
     expect(warningMessage("MISSING_TP")).toMatch(/take profit/i);
+    expect(warningMessage("MISSING_MARK")).toMatch(/mark price/i);
   });
 });
 

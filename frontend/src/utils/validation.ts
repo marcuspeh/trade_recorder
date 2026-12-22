@@ -200,6 +200,7 @@ export const WARNING_MESSAGES: Record<WarningCode, string> = {
   TP_ABOVE_ENTRY: "Take profit is at or above the entry price for a SHORT position.",
   MISSING_SL: "No stop loss set.",
   MISSING_TP: "No take profit set.",
+  MISSING_MARK: "No current mark price available.",
 };
 
 export function warningMessage(code: WarningCode): string {
