@@ -1,0 +1,77 @@
+# Standalone compose file for the trade_tracker backend.
+# Run from this directory:
+#   docker compose up -d --build
+#
+# - Builds only the backend image (Go binary compiled into the image; rebuild
+#   to pick up code changes — no source bind-mount).
+# - Requires the existing shared MySQL on `spending-tracker-net` with schema
+#   `trade_tracker` and the configured user created (migrations do not create
+#   databases). `.env` in this directory is loaded automatically for
+#   interpolation; copy .env.example to .env and fill in MYSQL_*.
+# - Requires external docker networks: spending-tracker-net (MySQL),
+#   logging-net (logging SDK Kafka), trade-tracker-net (frontend).
+#   Create the last one with: docker network create trade-tracker-net
+#
+# Host port / bind:
+#   BACKEND_BIND        Host IP to bind, default 127.0.0.1 (loopback-only).
+#                       The API has no auth, so it must not be exposed on all
+#                       interfaces (tech design §11). Set to the host's
+#                       Tailscale IP or 0.0.0.0 to override.
+#   TRADE_TRACKER_PORT  Published host port, default 8000. The container
+#                       always listens on 8000 internally (fixed so the image
+#                       HEALTHCHECK on /healthz matches).
+#
+# MARKETDATA_URL: default below assumes a `market-data-service` host reachable
+# from this container. The deployed market-data-service may instead live on
+# algo01-net/algo02-net (container `market-data`), which this container is not
+# attached to — override MARKETDATA_URL in .env if it does not resolve here.
+
+services:
+  trade_tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    image: trade_tracker:latest
+    container_name: trade_tracker
+    restart: unless-stopped
+
+    ports:
+      - "${BACKEND_BIND:-127.0.0.1}:${TRADE_TRACKER_PORT:-8000}:8000"
+
+    environment:
+      # Fixed in-container listen port; see port notes above.
+      TRADE_TRACKER_PORT: "8000"
+      MYSQL_HOST: ${MYSQL_HOST:?MYSQL_HOST must be set in backend/.env}
+      MYSQL_PORT: ${MYSQL_PORT:?MYSQL_PORT must be set in backend/.env}
+      MYSQL_USER: ${MYSQL_USER:?MYSQL_USER must be set in backend/.env}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:?MYSQL_PASSWORD must be set in backend/.env}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:?MYSQL_DATABASE must be set in backend/.env}
+      MARKETDATA_URL: ${MARKETDATA_URL:-http://market-data-service:3556}
+      VALUATION_TIME: "${VALUATION_TIME:-16:30}"
+      RETRY_INTERVAL: ${RETRY_INTERVAL:-15m}
+      # Logging SDK (logging_system). The brokers host is reachable
+      # via the shared `logging-net` docker network.
+      LOG_KAFKA_BROKERS: ${LOG_KAFKA_BROKERS:-logging-kafka:9092}
+      LOG_TOPIC: ${LOG_TOPIC:-logs}
+      LOG_PROJECT: ${LOG_PROJECT:-trade-tracker}
+      LOG_ASYNC_CAPACITY: ${LOG_ASYNC_CAPACITY:-4096}
+      LOG_FLUSH_INTERVAL: ${LOG_FLUSH_INTERVAL:-1.0}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_DISABLED: ${LOG_DISABLED:-0}
+
+    # Healthcheck comes from the image (Dockerfile HEALTHCHECK on /healthz),
+    # so `docker run` and compose share the same probe.
+
+    networks:
+      - spending-tracker-net
+      - logging-net
+      - trade-tracker-net
+
+networks:
+  spending-tracker-net:
+    external: true
+  logging-net:
+    external: true
+  trade-tracker-net:
+    external: true
