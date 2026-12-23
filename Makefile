@@ -5,26 +5,28 @@ TEST_MYSQL_DSN ?= trade_tracker:trade_tracker_password@tcp(127.0.0.1:3307)/trade
 
 help:
 	@echo "Targets:"
-	@echo "  dev-backend       - Run backend service locally"
-	@echo "  dev-frontend      - Run frontend dev server (once scaffolded)"
-	@echo "  build             - Build backend binary"
-	@echo "  test              - Run backend and SDK unit tests (integration skips without a test DB)"
+	@echo "  dev-backend       - Run backend locally (sources backend/.env when present)"
+	@echo "  dev-frontend      - Run frontend Vite dev server"
+	@echo "  build             - Build backend binary and frontend production bundle"
+	@echo "  test              - Run backend, SDK and frontend unit tests (DB integration tests skip without a test DB)"
 	@echo "  test-integration  - Start compose mysql-test, run integration tests, tear it down"
 	@echo "  lint              - Vet and check formatting of backend and SDK"
 	@echo "  clean             - Remove build/cache artifacts"
 
 dev-backend:
-	cd backend && go run ./app
+	cd backend && { if [ -f .env ]; then set -a; . ./.env; set +a; fi; go run ./app; }
 
 dev-frontend:
 	cd frontend && npm run dev
 
 build:
 	cd backend && mkdir -p bin && go build -o bin/trade_tracker ./app
+	cd frontend && npm run build
 
 test:
 	cd backend && go test ./...
 	cd sdk/go && go test ./...
+	cd frontend && npm test
 
 test-integration:
 	docker compose -f backend/docker-compose.test.yml up -d --wait
@@ -41,4 +43,4 @@ lint:
 
 clean:
 	rm -rf backend/bin
-	rm -rf frontend/node_modules frontend/dist
+	rm -rf frontend/node_modules frontend/dist frontend/tsconfig.tsbuildinfo

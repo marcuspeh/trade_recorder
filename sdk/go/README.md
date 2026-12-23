@@ -84,7 +84,7 @@ Environment variables (read by `NewClientFromEnv`):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TRACKER_URL` | empty (disabled) | Tracker service root, e.g. `http://trade-tracker:8000`. Empty disables the client. |
+| `TRACKER_URL` | empty (disabled) | Tracker service root, e.g. `http://trade_tracker:8000`. Empty disables the client. |
 | `TRACKER_KEY` | empty | Optional key sent as `X-API-Key` on every request. The current API has no authentication and ignores it; reserved for future use. |
 | `TRACKER_TIMEOUT` | `5s` | Per-HTTP-request timeout (Go duration syntax, e.g. `2s`, `500ms`). |
 

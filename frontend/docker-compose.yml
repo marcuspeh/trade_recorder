@@ -32,8 +32,8 @@
 #   FRONTEND_BIND=$(tailscale ip -4 | head -n1) FRONTEND_PORT=8080 \
 #     docker compose up -d
 #
-# `host.docker.internal` works out of the box on Docker Desktop and on
-# Linux hosts started with `--add-host=host.docker.internal:host-gateway`.
+# `host.docker.internal` works out of the box on Docker Desktop; on Linux the
+# extra_hosts mapping below points it at the host gateway (host-gateway).
 
 services:
   trade_tracker_frontend:
@@ -56,6 +56,8 @@ services:
       # with no path (trailing slash(es) are stripped by the container CMD);
       # a path component such as http://host:8000/api/ is rejected at start.
       BACKEND_UPSTREAM: ${BACKEND_UPSTREAM:-http://trade_tracker:8000/}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - trade-tracker-net
 

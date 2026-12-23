@@ -4,7 +4,8 @@
 #   VITE_API_URL  Base URL the browser hits for API requests. The default
 #                 ("/api") is a relative path that nginx proxies to the
 #                 backend over the docker network (or host via
-#                 `host.docker.internal` — see docker-compose.yml).
+#                 `host.docker.internal`, mapped by extra_hosts in
+#                 docker-compose.yml — see there).
 #
 # Runtime:
 #   - nginx serves the built SPA on container port 80.
@@ -19,7 +20,9 @@
 #   BACKEND_UPSTREAM=http://trade_tracker:8000/
 # Override at `docker run` time with `-e BACKEND_UPSTREAM=...` to point
 # at a backend running on the host (e.g.
-# `http://host.docker.internal:8000/`). BACKEND_UPSTREAM must be
+# `http://host.docker.internal:8000/`; on Linux add
+# `--add-host=host.docker.internal:host-gateway` to `docker run`, while
+# docker-compose.yml maps it automatically). BACKEND_UPSTREAM must be
 # scheme://host[:port] with no path component; http:// or https:// is
 # required. Trailing slash(es) are stripped at container start, and the
 # container exits non-zero with an error if a path remains or the scheme
