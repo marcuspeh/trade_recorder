@@ -18,6 +18,7 @@ import {
 } from "../components/Badges";
 import { DrawdownChart } from "../components/charts/DrawdownChart";
 import { EquityChart } from "../components/charts/EquityChart";
+import { AuditTab } from "../components/AuditTab";
 import { CashLedgerTab } from "../components/CashLedgerTab";
 import {
   DeleteEntryModal,
@@ -62,7 +63,6 @@ import { warningMessage } from "../utils/validation";
 // Detail page route: /trackers/:id with URL-driven tabs (?tab=positions).
 // The default "positions" tab carries the performance analytics (equity,
 // drawdown, metrics tiles, monthly returns) plus the open positions table.
-// Audit is a placeholder filled by M4-09.
 
 type DetailTab = "positions" | "trades" | "ledger" | "audit";
 
@@ -72,10 +72,6 @@ const TABS: readonly { value: DetailTab; label: string }[] = [
   { value: "ledger", label: "Ledger" },
   { value: "audit", label: "Audit" },
 ];
-
-const TAB_PLACEHOLDERS: Record<"audit", string> = {
-  audit: "The audit tab will be added in M4-09.",
-};
 
 function parseTab(raw: string | null): DetailTab {
   if (raw === "trades" || raw === "ledger" || raw === "audit") return raw;
@@ -1096,21 +1092,6 @@ function PositionsTab({ trackerId }: { trackerId: string }): ReactElement {
   );
 }
 
-function TabPlaceholder({
-  tab,
-}: {
-  tab: "audit";
-}): ReactElement {
-  return (
-    <div
-      role="status"
-      className="rounded-lg border border-dashed border-slate-200 bg-white px-4 py-8 text-center text-sm text-slate-500"
-    >
-      {TAB_PLACEHOLDERS[tab]}
-    </div>
-  );
-}
-
 function NotFoundPanel({ message }: { message: string }): ReactElement {
   return (
     <div className="space-y-2 rounded-lg border border-slate-200 bg-white px-4 py-8 text-center shadow-sm">
@@ -1208,7 +1189,7 @@ export function TrackerDetailPage(): ReactElement {
           ) : tab === "ledger" ? (
             <CashLedgerTab trackerId={tracker.id} />
           ) : (
-            <TabPlaceholder tab={tab} />
+            <AuditTab trackerId={tracker.id} />
           )}
         </div>
       </div>

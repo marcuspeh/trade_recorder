@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type {
+  AuditEntry,
   CashFlow,
   EquityRow,
   OpenPosition,
@@ -258,6 +259,21 @@ function makeTrade(overrides: Partial<Trade> = {}): Trade {
   };
 }
 
+function makeAuditEntry(overrides: Partial<AuditEntry> = {}): AuditEntry {
+  return {
+    id: "audit-1",
+    tracker_id: "t1",
+    entity_type: "entry",
+    entity_id: "e1",
+    action: "CREATE",
+    before: null,
+    after: { id: "e1", symbol: "MSFT", quantity: 5 },
+    at: "2026-01-05T14:30:00Z",
+    actor: "framework",
+    ...overrides,
+  };
+}
+
 interface TrackerApiOptions {
   tracker?: TrackerDetail;
   positions?: OpenPosition[];
@@ -265,6 +281,7 @@ interface TrackerApiOptions {
   stats?: StatsResponse;
   trades?: Trade[];
   cashFlows?: CashFlow[];
+  audit?: AuditEntry[];
 }
 
 function analyticsResponse(
@@ -291,6 +308,9 @@ function analyticsResponse(
   }
   if (path === "/v1/trackers/t1/cash-flows") {
     return { data: { cash_flows: options.cashFlows ?? [] } };
+  }
+  if (path === "/v1/audit") {
+    return { data: { audit: options.audit ?? [] } };
   }
   return { data: {} };
 }
@@ -776,6 +796,7 @@ describe("TrackerDetailPage", () => {
     installTrackerApi({
       positions: [makeOpenPosition()],
       trades: [makeTrade()],
+      audit: [makeAuditEntry()],
     });
     renderPage("/trackers/t1?tab=trades");
 
@@ -834,8 +855,18 @@ describe("TrackerDetailPage", () => {
     expect(screen.queryByRole("table")).not.toBeInTheDocument();
 
     fireEvent.click(auditTab);
-    await screen.findByText("The audit tab will be added in M4-09.");
+    const auditTable = await screen.findByRole("table", {
+      name: "Audit history",
+    });
     expect(auditTab).toHaveAttribute("aria-selected", "true");
+    expect(
+      screen.getByTestId("location"),
+    ).toHaveTextContent("/trackers/t1?tab=audit");
+    expect(within(auditTable).getByText("MSFT")).toBeInTheDocument();
+    expect(within(auditTable).getByText("CREATE")).toBeInTheDocument();
+    expect(mockRequests.map((request) => request.url)).toContain(
+      "/v1/audit?tracker_id=t1",
+    );
   });
 
   it("shows a loading panel while the tracker is pending", async () => {
