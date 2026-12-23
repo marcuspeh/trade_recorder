@@ -714,4 +714,210 @@ describe("TradesTab", () => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
   });
+
+  it("opens the SL/TP modal from a trade row and patches only changed current levels", async () => {
+    const patchBodies: unknown[] = [];
+    installMockApiAdapter((config) => {
+      const url = config.url ?? "";
+      const method = (config.method ?? "get").toLowerCase();
+      if (url.startsWith("/v1/trackers/t1/trades")) {
+        return { data: { trades: [makeTrade()] } };
+      }
+      if (url === "/v1/entries/e1" && method === "patch") {
+        patchBodies.push(JSON.parse(String(config.data)));
+        return { data: { id: "e1", warnings: [] } };
+      }
+      return { data: {} };
+    });
+    renderTradesTab();
+    const table = await screen.findByRole("table", { name: "Trades" });
+    const levelsButton = within(table).getByRole("button", {
+      name: "Update SL/TP for AAPL trade e1",
+    });
+    expect(levelsButton.className).toContain("min-h-10");
+    fireEvent.click(levelsButton);
+
+    const modal = await screen.findByRole("dialog", { name: "Update SL/TP" });
+    expect(within(modal).getByLabelText("Stop loss")).toHaveValue("95");
+    expect(within(modal).getByLabelText("Take profit")).toHaveValue("120");
+    expect(within(modal).getByLabelText("Initial stop loss")).toHaveValue("90");
+    expect(within(modal).getByLabelText("Initial take profit")).toHaveValue(
+      "120",
+    );
+    fireEvent.change(within(modal).getByLabelText("Stop loss"), {
+      target: { value: "97" },
+    });
+    fireEvent.click(within(modal).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(patchBodies).toEqual([{ stop_loss: 97 }]);
+    const patch = mockRequests.find(
+      (request) => (request.method ?? "get").toLowerCase() === "patch",
+    );
+    expect(patch?.url).toBe("/v1/entries/e1");
+  });
+
+  it("opens entry action modals from the trade drawer and keeps the drawer on nested Escape", async () => {
+    installTradesApi([makeTrade()]);
+    renderTradesTab();
+    const table = await screen.findByRole("table", { name: "Trades" });
+    fireEvent.click(
+      within(table).getByRole("button", {
+        name: "View details for AAPL trade e1",
+      }),
+    );
+    let drawer = await screen.findByRole("dialog", {
+      name: "AAPL trade details",
+    });
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Update SL/TP" }));
+    const levelsModal = await screen.findByRole("dialog", {
+      name: "Update SL/TP",
+    });
+    expect(within(levelsModal).getByLabelText("Stop loss")).toHaveValue("95");
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Update SL/TP" }),
+      ).not.toBeInTheDocument();
+    });
+    // Nested modal Escape must not close the underlying drawer.
+    drawer = screen.getByRole("dialog", { name: "AAPL trade details" });
+    expect(drawer).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Edit entry" }));
+    let modal = await screen.findByRole("dialog", { name: "Edit entry" });
+    expect(within(modal).getByLabelText("Symbol")).toHaveValue("AAPL");
+    expect(within(modal).getByLabelText("Commission")).toHaveValue("1");
+    fireEvent.click(within(modal).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Edit entry" })).not.toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Delete entry" }));
+    modal = await screen.findByRole("dialog", { name: "Delete entry" });
+    expect(modal).toHaveTextContent("AAPL");
+    fireEvent.click(within(modal).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog", { name: "Delete entry" })).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("dialog", { name: "AAPL trade details" }),
+    ).toBeInTheDocument();
+  });
+
+  it("corrects exit reason, edits an exit and deletes it from the trade drawer", async () => {
+    let trades = [makeTrade()];
+    const patchBodies: unknown[] = [];
+    const deleteUrls: string[] = [];
+    installMockApiAdapter((config) => {
+      const url = config.url ?? "";
+      const method = (config.method ?? "get").toLowerCase();
+      if (url.startsWith("/v1/trackers/t1/trades")) {
+        return { data: { trades } };
+      }
+      if (url === "/v1/exits/x1" && method === "patch") {
+        const body = JSON.parse(String(config.data)) as Partial<Exit>;
+        patchBodies.push(body);
+        trades = trades.map((trade) => ({
+          ...trade,
+          exits: (trade.exits ?? []).map((exit) =>
+            exit.id === "x1"
+              ? {
+                  ...exit,
+                  ...(body.price !== undefined ? { price: body.price } : {}),
+                  ...(body.reason !== undefined
+                    ? { reason: body.reason, reason_source: "MANUAL" as const }
+                    : {}),
+                }
+              : exit,
+          ),
+        }));
+        return { data: trades[0].exits[0] };
+      }
+      if (url === "/v1/exits/x1" && method === "delete") {
+        deleteUrls.push(url);
+        trades = trades.map((trade) => ({
+          ...trade,
+          exits: (trade.exits ?? []).filter((exit) => exit.id !== "x1"),
+        }));
+        return { status: 204, data: undefined };
+      }
+      return { data: {} };
+    });
+    renderTradesTab();
+    const table = await screen.findByRole("table", { name: "Trades" });
+    fireEvent.click(
+      within(table).getByRole("button", {
+        name: "View details for AAPL trade e1",
+      }),
+    );
+    let drawer = await screen.findByRole("dialog", {
+      name: "AAPL trade details",
+    });
+
+    const exitTable = (): HTMLElement =>
+      within(screen.getByRole("dialog", { name: "AAPL trade details" })).getByRole(
+        "table",
+        { name: "Exits" },
+      );
+    fireEvent.click(
+      within(exitTable()).getByRole("button", {
+        name: "Correct reason for exit x1",
+      }),
+    );
+    let modal = await screen.findByRole("dialog", {
+      name: "Correct exit reason",
+    });
+    fireEvent.change(within(modal).getByLabelText("Exit reason"), {
+      target: { value: "SL" },
+    });
+    fireEvent.click(within(modal).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Correct exit reason" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(patchBodies).toEqual([{ reason: "SL" }]);
+    drawer = screen.getByRole("dialog", { name: "AAPL trade details" });
+    await waitFor(() => {
+      expect(within(exitTable()).getByText("SL")).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      within(exitTable()).getByRole("button", { name: "Edit exit x1" }),
+    );
+    modal = await screen.findByRole("dialog", { name: "Edit exit" });
+    expect(within(modal).getByLabelText("Price")).toHaveValue("150");
+    expect(within(modal).getByLabelText("Reason")).toHaveValue("SL");
+    fireEvent.change(within(modal).getByLabelText("Price"), {
+      target: { value: "155" },
+    });
+    fireEvent.click(within(modal).getByRole("button", { name: "Save" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Edit exit" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(patchBodies).toEqual([{ reason: "SL" }, { price: 155 }]);
+    drawer = screen.getByRole("dialog", { name: "AAPL trade details" });
+    await waitFor(() => {
+      expect(within(exitTable()).getByText("$155.00")).toBeInTheDocument();
+    });
+
+    fireEvent.click(
+      within(exitTable()).getByRole("button", { name: "Delete exit x1" }),
+    );
+    modal = await screen.findByRole("dialog", { name: "Delete exit" });
+    expect(modal).toHaveTextContent("restored to the entry's remaining quantity");
+    fireEvent.click(within(modal).getByRole("button", { name: "Delete" }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: "Delete exit" }),
+      ).not.toBeInTheDocument();
+    });
+    expect(deleteUrls).toEqual(["/v1/exits/x1"]);
+    drawer = screen.getByRole("dialog", { name: "AAPL trade details" });
+    await waitFor(() => {
+      const exitsRegion = within(drawer).getByRole("region", { name: "Exits" });
+      expect(within(exitsRegion).getByText("No exits recorded.")).toBeInTheDocument();
+    });
+  });
 });

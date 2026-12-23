@@ -25,6 +25,11 @@ import {
 import { cn } from "../lib/utils";
 import { validateDateRange } from "../utils/validation";
 import { EntryStatusBadge, SideBadge } from "./Badges";
+import {
+  EntryLevelsModal,
+  entryTargetFromTrade,
+  type EntryActionTarget,
+} from "./EntryModals";
 import { ErrorBanner } from "./ErrorBanner";
 import {
   ResponsiveTable,
@@ -146,6 +151,7 @@ function exitReasonText(trade: Trade): string {
 
 function buildTradeColumns(
   onView: (entryId: string) => void,
+  onEditLevels: (trade: Trade) => void,
 ): ResponsiveTableColumn<Trade>[] {
   return [
     {
@@ -275,17 +281,27 @@ function buildTradeColumns(
     {
       key: "actions",
       header: "Details",
-      mobileLabel: "Details",
+      mobileLabel: "Actions",
       align: "right",
       render: (row) => (
-        <Button
-          size="sm"
-          variant="secondary"
-          aria-label={`View details for ${row.symbol} trade ${row.entry_id}`}
-          onClick={() => onView(row.entry_id)}
-        >
-          View
-        </Button>
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label={`Update SL/TP for ${row.symbol} trade ${row.entry_id}`}
+            onClick={() => onEditLevels(row)}
+          >
+            SL/TP
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label={`View details for ${row.symbol} trade ${row.entry_id}`}
+            onClick={() => onView(row.entry_id)}
+          >
+            View
+          </Button>
+        </div>
       ),
     },
   ];
@@ -295,6 +311,9 @@ export function TradesTab({ trackerId }: { trackerId: string }): ReactElement {
   const [draft, setDraft] = useState<TradeFilters>({ ...EMPTY_FILTERS });
   const [applied, setApplied] = useState<TradeFilters>({ ...EMPTY_FILTERS });
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null);
+  const [levelsTarget, setLevelsTarget] = useState<EntryActionTarget | null>(
+    null,
+  );
 
   const appliedParams = useMemo(() => filtersToParams(applied), [applied]);
   const activeFilterCount = countActiveFilters(applied);
@@ -310,7 +329,11 @@ export function TradesTab({ trackerId }: { trackerId: string }): ReactElement {
   );
   const hasDateErrors = Object.keys(dateErrors).length > 0;
   const columns = useMemo(
-    () => buildTradeColumns((entryId) => setSelectedEntryId(entryId)),
+    () =>
+      buildTradeColumns(
+        (entryId) => setSelectedEntryId(entryId),
+        (trade) => setLevelsTarget(entryTargetFromTrade(trade)),
+      ),
     [],
   );
 
@@ -489,6 +512,13 @@ export function TradesTab({ trackerId }: { trackerId: string }): ReactElement {
         trade={selectedTrade}
         onClose={() => setSelectedEntryId(null)}
       />
+
+      {levelsTarget ? (
+        <EntryLevelsModal
+          entry={levelsTarget}
+          onClose={() => setLevelsTarget(null)}
+        />
+      ) : null}
     </section>
   );
 }

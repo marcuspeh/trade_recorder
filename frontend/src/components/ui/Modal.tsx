@@ -60,6 +60,14 @@ export function Modal({
     panelRef.current?.focus();
 
     function handleKeyDown(event: KeyboardEvent) {
+      // When another dialog (e.g. a modal opened over this one) is stacked
+      // on top, let the top-most dialog handle Escape and focus trapping.
+      const dialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"]'),
+      );
+      if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== panelRef.current) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();

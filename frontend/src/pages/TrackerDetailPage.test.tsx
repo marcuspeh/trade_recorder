@@ -945,4 +945,216 @@ describe("TrackerDetailPage", () => {
     const table = await screen.findByRole("table", { name: "Open positions" });
     expect(within(table).getByText("AAPL")).toBeInTheDocument();
   });
+
+  it("edits tracker notes and tags from the header modal and updates the header", async () => {
+    let current = makeTrackerDetail();
+    const patchBodies: unknown[] = [];
+    installMockApiAdapter((config) => {
+      const url = config.url ?? "";
+      const method = (config.method ?? "get").toLowerCase();
+      if (url === "/v1/trackers/t1" && method === "patch") {
+        const body = JSON.parse(String(config.data)) as Record<string, unknown>;
+        patchBodies.push(body);
+        current = { ...current, ...(body as Partial<TrackerDetail>) };
+        return { data: current };
+      }
+      if (url === "/v1/trackers/t1") return { data: current };
+      return analyticsResponse(url, {});
+    });
+    renderPage();
+
+    await screen.findByRole("heading", { name: "Alpha Momentum" });
+    const trigger = screen.getByRole("button", { name: "Edit notes & tags" });
+    expect(trigger.className).toContain("min-h-10");
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("dialog", {
+      name: "Edit notes & tags",
+    });
+    expect(within(dialog).getByLabelText("Notes")).toHaveValue(
+      "Watch CPI prints.",
+    );
+    expect(within(dialog).getByLabelText("Tags")).toHaveValue(
+      "momentum, swing",
+    );
+    fireEvent.change(within(dialog).getByLabelText("Notes"), {
+      target: { value: "Updated thesis" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Tags"), {
+      target: { value: "alpha, breakout, alpha" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(patchBodies).toEqual([
+      { notes: "Updated thesis", tags: ["alpha", "breakout"] },
+    ]);
+    await waitFor(() => {
+      expect(screen.getByRole("region", { name: "Notes" })).toHaveTextContent(
+        "Updated thesis",
+      );
+    });
+    const tags = screen.getByRole("region", { name: "Tags" });
+    expect(within(tags).getByText("alpha")).toBeInTheDocument();
+    expect(within(tags).getByText("breakout")).toBeInTheDocument();
+    expect(within(tags).queryByText("momentum")).not.toBeInTheDocument();
+  });
+
+  it("disables Add exit until positions data has loaded", async () => {
+    let resolvePositions!: (value: {
+      data: { positions: OpenPosition[] };
+    }) => void;
+    const positionsPending = new Promise<{
+      data: { positions: OpenPosition[] };
+    }>((resolve) => {
+      resolvePositions = resolve;
+    });
+    installMockApiAdapter((config) => {
+      const url = config.url ?? "";
+      if (url === "/v1/trackers/t1") return { data: makeTrackerDetail() };
+      if (url === "/v1/trackers/t1/positions") return positionsPending;
+      return analyticsResponse(url, {});
+    });
+    renderPage();
+
+    const addExit = await screen.findByRole("button", { name: "Add exit" });
+    expect(addExit).toBeDisabled();
+
+    await act(async () => {
+      resolvePositions({ data: { positions: [makeOpenPosition()] } });
+      await positionsPending;
+    });
+    await screen.findByRole("table", { name: "Open positions" });
+    expect(screen.getByRole("button", { name: "Add exit" })).not.toBeDisabled();
+  });
+
+  it("opens position manage actions and preselects the lot in the add exit modal", async () => {
+    installTrackerApi({ positions: [makeOpenPosition()] });
+    renderPage();
+
+    const table = await screen.findByRole("table", { name: "Open positions" });
+    const manage = within(table).getByRole("button", {
+      name: "Manage position AAPL e1",
+    });
+    expect(manage.className).toContain("min-h-10");
+    fireEvent.click(manage);
+    let dialog = await screen.findByRole("dialog", {
+      name: "Manage AAPL position",
+    });
+    expect(dialog).toHaveTextContent("6 of 10 remaining");
+    for (const name of ["Add exit", "Update SL/TP", "Edit entry", "Delete entry"]) {
+      const button = within(dialog).getByRole("button", { name });
+      expect(button.className).toContain("min-h-10");
+    }
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add exit" }));
+    dialog = await screen.findByRole("dialog", { name: "Add exit" });
+    expect(within(dialog).getByLabelText("Match mode")).toHaveValue("lot");
+    expect(within(dialog).getByLabelText("Lot")).toHaveValue("e1");
+    expect(dialog).toHaveTextContent("Remaining quantity: 6 of 10 · AAPL LONG");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Generic Add exit defaults to FIFO by symbol.
+    fireEvent.click(screen.getByRole("button", { name: "Add exit" }));
+    dialog = await screen.findByRole("dialog", { name: "Add exit" });
+    expect(within(dialog).getByLabelText("Match mode")).toHaveValue("fifo");
+    expect(within(dialog).getByLabelText("Symbol")).toHaveValue("AAPL");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(manage);
+    dialog = await screen.findByRole("dialog", { name: "Manage AAPL position" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update SL/TP" }));
+    dialog = await screen.findByRole("dialog", { name: "Update SL/TP" });
+    expect(within(dialog).getByLabelText("Stop loss")).toHaveValue("95");
+    expect(within(dialog).getByLabelText("Initial stop loss")).toHaveValue("90");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(manage);
+    dialog = await screen.findByRole("dialog", { name: "Manage AAPL position" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Edit entry" }));
+    dialog = await screen.findByRole("dialog", { name: "Edit entry" });
+    expect(within(dialog).getByLabelText("Symbol")).toHaveValue("AAPL");
+    expect(within(dialog).getByLabelText("Commission")).toHaveValue("1");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+
+    fireEvent.click(manage);
+    dialog = await screen.findByRole("dialog", { name: "Manage AAPL position" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete entry" }));
+    dialog = await screen.findByRole("dialog", { name: "Delete entry" });
+    expect(dialog).toHaveTextContent("AAPL");
+    expect(dialog).toHaveTextContent("soft-deleted");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+
+  it("adds an entry from the positions header and refreshes positions", async () => {
+    let positions: OpenPosition[] = [];
+    const postBodies: unknown[] = [];
+    installMockApiAdapter((config) => {
+      const url = config.url ?? "";
+      const method = (config.method ?? "get").toLowerCase();
+      if (url === "/v1/trackers/t1/entries" && method === "post") {
+        const body = JSON.parse(String(config.data)) as Record<string, unknown>;
+        postBodies.push(body);
+        positions = [
+          makeOpenPosition({
+            entry_id: "e-new",
+            symbol: String(body.symbol),
+            side: body.side as OpenPosition["side"],
+            status: "OPEN",
+            quantity: Number(body.quantity),
+            remaining_quantity: Number(body.quantity),
+            entry_price: Number(body.price),
+            entry_time: String(body.executed_at),
+          }),
+        ];
+        return { status: 201, data: { id: "e-new", tracker_id: "t1", warnings: [] } };
+      }
+      if (url === "/v1/trackers/t1") return { data: makeTrackerDetail() };
+      return analyticsResponse(url, { positions });
+    });
+    renderPage();
+
+    await screen.findByText("No open positions.");
+    fireEvent.click(screen.getByRole("button", { name: "Add entry" }));
+    const dialog = await screen.findByRole("dialog", { name: "Add entry" });
+    fireEvent.change(within(dialog).getByLabelText("Symbol"), {
+      target: { value: " msft " },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Quantity"), {
+      target: { value: "5" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Price"), {
+      target: { value: "200" },
+    });
+    fireEvent.change(within(dialog).getByLabelText("Executed at"), {
+      target: { value: "2026-01-15T09:30" },
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+    expect(postBodies).toEqual([
+      {
+        symbol: "MSFT",
+        side: "LONG",
+        quantity: 5,
+        price: 200,
+        executed_at: "2026-01-15T14:30:00Z",
+        commission: 0,
+      },
+    ]);
+    const post = mockRequests.find(
+      (request) =>
+        request.url === "/v1/trackers/t1/entries" &&
+        request.method?.toLowerCase() === "post",
+    );
+    expect(String(post?.headers.get("Idempotency-Key"))).toMatch(
+      /^[0-9A-HJKMNP-TV-Z]{26}$/,
+    );
+    const table = await screen.findByRole("table", { name: "Open positions" });
+    expect(within(table).getByText("MSFT")).toBeInTheDocument();
+  });
 });

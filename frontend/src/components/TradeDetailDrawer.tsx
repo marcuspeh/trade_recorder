@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import type {
   Exit,
@@ -23,9 +24,22 @@ import { cn } from "../lib/utils";
 import { entryLevelWarnings, warningMessage } from "../utils/validation";
 import { EntryStatusBadge, SideBadge } from "./Badges";
 import {
+  DeleteEntryModal,
+  EntryEditModal,
+  EntryLevelsModal,
+  entryTargetFromTrade,
+  type EntryActionTarget,
+} from "./EntryModals";
+import {
+  DeleteExitModal,
+  ExitEditModal,
+  ExitReasonModal,
+} from "./ExitModals";
+import {
   ResponsiveTable,
   type ResponsiveTableColumn,
 } from "./ResponsiveTable";
+import { Button } from "./ui/Button";
 import { Drawer } from "./ui/Drawer";
 
 export const EXIT_REASON_LABELS: Record<ExitReason, string> = {
@@ -70,78 +84,137 @@ function DetailField({
   );
 }
 
-const EXIT_COLUMNS: ResponsiveTableColumn<Exit>[] = [
-  {
-    key: "exit",
-    header: "Exit",
-    primary: true,
-    render: (row) => (
-      <div className="space-y-0.5">
-        <div className="font-medium tabular-nums text-slate-900">
-          {formatCurrency(row.price)}
-        </div>
-        <div className="text-xs text-slate-500">
-          {formatNY(row.exit_time)}
-        </div>
-      </div>
-    ),
-  },
-  {
-    key: "quantity",
-    header: "Qty",
-    align: "right",
-    render: (row) => (
-      <span className="tabular-nums">{formatQuantity(row.quantity)}</span>
-    ),
-  },
-  {
-    key: "commission",
-    header: "Commission",
-    align: "right",
-    render: (row) => (
-      <span className="tabular-nums">{formatCurrency(row.commission)}</span>
-    ),
-  },
-  {
-    key: "reason",
-    header: "Reason",
-    render: (row) => EXIT_REASON_LABELS[row.reason],
-  },
-  {
-    key: "realized_pnl",
-    header: "Realized PnL",
-    align: "right",
-    render: (row) => (
-      <span
-        className={cn("tabular-nums", returnToneClass(row.realized_pnl))}
-      >
-        {formatSignedCurrency(row.realized_pnl)}
-      </span>
-    ),
-  },
-  {
-    key: "realized_r",
-    header: "Realized R",
-    align: "right",
-    render: (row) => (
-      <span className={cn("tabular-nums", toneForNumber(row.realized_r))}>
-        {formatR(row.realized_r)}
-      </span>
-    ),
-  },
-  {
-    key: "notes",
-    header: "Notes",
-    render: (row) =>
-      row.notes?.trim() ? (
-        <span className="break-words">{row.notes}</span>
-      ) : (
-        <span className="text-slate-500">{EMPTY_VALUE}</span>
-      ),
-  },
-];
+interface ExitRowActions {
+  onCorrectReason: (exit: Exit) => void;
+  onEdit: (exit: Exit) => void;
+  onDelete: (exit: Exit) => void;
+}
 
-function TradeDetail({ trade }: { trade: Trade }): ReactElement {
+function buildExitColumns(
+  actions: ExitRowActions,
+): ResponsiveTableColumn<Exit>[] {
+  return [
+    {
+      key: "exit",
+      header: "Exit",
+      primary: true,
+      render: (row) => (
+        <div className="space-y-0.5">
+          <div className="font-medium tabular-nums text-slate-900">
+            {formatCurrency(row.price)}
+          </div>
+          <div className="text-xs text-slate-500">
+            {formatNY(row.exit_time)}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "quantity",
+      header: "Qty",
+      align: "right",
+      render: (row) => (
+        <span className="tabular-nums">{formatQuantity(row.quantity)}</span>
+      ),
+    },
+    {
+      key: "commission",
+      header: "Commission",
+      align: "right",
+      render: (row) => (
+        <span className="tabular-nums">{formatCurrency(row.commission)}</span>
+      ),
+    },
+    {
+      key: "reason",
+      header: "Reason",
+      render: (row) => EXIT_REASON_LABELS[row.reason],
+    },
+    {
+      key: "realized_pnl",
+      header: "Realized PnL",
+      align: "right",
+      render: (row) => (
+        <span
+          className={cn("tabular-nums", returnToneClass(row.realized_pnl))}
+        >
+          {formatSignedCurrency(row.realized_pnl)}
+        </span>
+      ),
+    },
+    {
+      key: "realized_r",
+      header: "Realized R",
+      align: "right",
+      render: (row) => (
+        <span className={cn("tabular-nums", toneForNumber(row.realized_r))}>
+          {formatR(row.realized_r)}
+        </span>
+      ),
+    },
+    {
+      key: "notes",
+      header: "Notes",
+      render: (row) =>
+        row.notes?.trim() ? (
+          <span className="break-words">{row.notes}</span>
+        ) : (
+          <span className="text-slate-500">{EMPTY_VALUE}</span>
+        ),
+    },
+    {
+      key: "actions",
+      header: "Actions",
+      mobileLabel: "Actions",
+      align: "right",
+      render: (row) => (
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label={`Correct reason for exit ${row.id}`}
+            onClick={() => actions.onCorrectReason(row)}
+          >
+            Correct reason
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            aria-label={`Edit exit ${row.id}`}
+            onClick={() => actions.onEdit(row)}
+          >
+            Edit exit
+          </Button>
+          <Button
+            size="sm"
+            variant="danger"
+            aria-label={`Delete exit ${row.id}`}
+            onClick={() => actions.onDelete(row)}
+          >
+            Delete exit
+          </Button>
+        </div>
+      ),
+    },
+  ];
+}
+
+interface TradeDetailActions {
+  onEditLevels: () => void;
+  onEditEntry: () => void;
+  onDeleteEntry: () => void;
+  onCorrectExitReason: (exit: Exit) => void;
+  onEditExit: (exit: Exit) => void;
+  onDeleteExit: (exit: Exit) => void;
+}
+
+function TradeDetail({
+  trade,
+  actions,
+}: {
+  trade: Trade;
+  actions: TradeDetailActions;
+}): ReactElement {
   const notes = trade.notes?.trim() ?? "";
   const tags = trade.tags ?? [];
   const exits = trade.exits ?? [];
@@ -156,8 +229,30 @@ function TradeDetail({ trade }: { trade: Trade }): ReactElement {
     trade.current_tp,
   );
 
+  const exitColumns = buildExitColumns({
+    onCorrectReason: actions.onCorrectExitReason,
+    onEdit: actions.onEditExit,
+    onDelete: actions.onDeleteExit,
+  });
+
   return (
     <div className="space-y-6">
+      <section aria-label="Trade actions" className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="secondary"
+          onClick={actions.onEditLevels}
+        >
+          Update SL/TP
+        </Button>
+        <Button size="sm" variant="secondary" onClick={actions.onEditEntry}>
+          Edit entry
+        </Button>
+        <Button size="sm" variant="danger" onClick={actions.onDeleteEntry}>
+          Delete entry
+        </Button>
+      </section>
+
       <section aria-label="Trade summary" className="space-y-3">
         <h3 className="text-sm font-semibold tracking-tight text-slate-900">
           Entry and result
@@ -327,7 +422,7 @@ function TradeDetail({ trade }: { trade: Trade }): ReactElement {
           <p className="text-sm text-slate-500">No exits recorded.</p>
         ) : (
           <ResponsiveTable
-            columns={EXIT_COLUMNS}
+            columns={exitColumns}
             rows={exits}
             rowKey={(row) => row.id}
             caption="Exits"
@@ -368,13 +463,86 @@ export function TradeDetailDrawer({
   trade: Trade | null;
   onClose: () => void;
 }): ReactElement | null {
+  const [levelsTarget, setLevelsTarget] = useState<EntryActionTarget | null>(
+    null,
+  );
+  const [editEntryTarget, setEditEntryTarget] =
+    useState<EntryActionTarget | null>(null);
+  const [deleteEntryTarget, setDeleteEntryTarget] =
+    useState<EntryActionTarget | null>(null);
+  const [reasonExit, setReasonExit] = useState<Exit | null>(null);
+  const [editExit, setEditExit] = useState<Exit | null>(null);
+  const [deleteExit, setDeleteExit] = useState<Exit | null>(null);
+
+  useEffect(() => {
+    if (trade === null) {
+      setLevelsTarget(null);
+      setEditEntryTarget(null);
+      setDeleteEntryTarget(null);
+      setReasonExit(null);
+      setEditExit(null);
+      setDeleteExit(null);
+    }
+  }, [trade]);
+
   return (
-    <Drawer
-      isOpen={trade !== null}
-      onClose={onClose}
-      title={trade ? `${trade.symbol} trade details` : "Trade details"}
-    >
-      {trade ? <TradeDetail trade={trade} /> : null}
-    </Drawer>
+    <>
+      <Drawer
+        isOpen={trade !== null}
+        onClose={onClose}
+        title={trade ? `${trade.symbol} trade details` : "Trade details"}
+      >
+        {trade ? (
+          <TradeDetail
+            trade={trade}
+            actions={{
+              onEditLevels: () =>
+                setLevelsTarget(entryTargetFromTrade(trade)),
+              onEditEntry: () =>
+                setEditEntryTarget(entryTargetFromTrade(trade)),
+              onDeleteEntry: () =>
+                setDeleteEntryTarget(entryTargetFromTrade(trade)),
+              onCorrectExitReason: (exit) => setReasonExit(exit),
+              onEditExit: (exit) => setEditExit(exit),
+              onDeleteExit: (exit) => setDeleteExit(exit),
+            }}
+          />
+        ) : null}
+      </Drawer>
+
+      {trade !== null && levelsTarget ? (
+        <EntryLevelsModal
+          entry={levelsTarget}
+          onClose={() => setLevelsTarget(null)}
+        />
+      ) : null}
+      {trade !== null && editEntryTarget ? (
+        <EntryEditModal
+          entry={editEntryTarget}
+          onClose={() => setEditEntryTarget(null)}
+        />
+      ) : null}
+      {trade !== null && deleteEntryTarget ? (
+        <DeleteEntryModal
+          entry={deleteEntryTarget}
+          onClose={() => setDeleteEntryTarget(null)}
+        />
+      ) : null}
+      {trade !== null && reasonExit ? (
+        <ExitReasonModal
+          exit={reasonExit}
+          onClose={() => setReasonExit(null)}
+        />
+      ) : null}
+      {trade !== null && editExit ? (
+        <ExitEditModal exit={editExit} onClose={() => setEditExit(null)} />
+      ) : null}
+      {trade !== null && deleteExit ? (
+        <DeleteExitModal
+          exit={deleteExit}
+          onClose={() => setDeleteExit(null)}
+        />
+      ) : null}
+    </>
   );
 }

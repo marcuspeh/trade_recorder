@@ -61,6 +61,14 @@ export function Drawer({
     panelRef.current?.focus();
 
     function handleKeyDown(event: KeyboardEvent) {
+      // A modal opened from the drawer is rendered after it in the portal
+      // stack; the top-most dialog owns Escape and Tab trapping.
+      const dialogs = Array.from(
+        document.querySelectorAll<HTMLElement>('[role="dialog"]'),
+      );
+      if (dialogs.length > 0 && dialogs[dialogs.length - 1] !== panelRef.current) {
+        return;
+      }
       if (event.key === "Escape") {
         event.preventDefault();
         onCloseRef.current();

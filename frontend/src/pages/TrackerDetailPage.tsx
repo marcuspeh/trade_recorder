@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type { ReactElement, ReactNode } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { formatInTimeZone } from "date-fns-tz";
@@ -18,6 +19,15 @@ import {
 import { DrawdownChart } from "../components/charts/DrawdownChart";
 import { EquityChart } from "../components/charts/EquityChart";
 import { CashLedgerTab } from "../components/CashLedgerTab";
+import {
+  DeleteEntryModal,
+  EntryCreateModal,
+  EntryEditModal,
+  EntryLevelsModal,
+  entryTargetFromPosition,
+  type EntryActionTarget,
+} from "../components/EntryModals";
+import { ExitCreateModal } from "../components/ExitModals";
 import { MonthlyReturnsGrid } from "../components/charts/MonthlyReturnsGrid";
 import { ErrorBanner } from "../components/ErrorBanner";
 import {
@@ -25,7 +35,9 @@ import {
   type ResponsiveTableColumn,
 } from "../components/ResponsiveTable";
 import { TradesTab } from "../components/TradesTab";
+import { TrackerNotesTagsModal } from "../components/TrackerNotesTagsModal";
 import { Button } from "../components/ui/Button";
+import { Modal } from "../components/ui/Modal";
 import { usePatchTracker } from "../hooks/mutations";
 import { useEquity, usePositions, useStats, useTracker } from "../hooks/queries";
 import {
@@ -269,6 +281,7 @@ function TrackerHeader({
   tracker: TrackerDetail;
 }): ReactElement {
   const patchTracker = usePatchTracker();
+  const [notesOpen, setNotesOpen] = useState(false);
 
   function toggleArchived(): void {
     patchTracker.mutate(
@@ -300,14 +313,23 @@ function TrackerHeader({
           </div>
         </div>
         <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
-          <Button
-            variant="secondary"
-            size="sm"
-            loading={patchTracker.isPending}
-            onClick={toggleArchived}
-          >
-            {tracker.archived ? "Unarchive" : "Archive"}
-          </Button>
+          <div className="flex flex-wrap gap-2 sm:justify-end">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setNotesOpen(true)}
+            >
+              Edit notes &amp; tags
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={patchTracker.isPending}
+              onClick={toggleArchived}
+            >
+              {tracker.archived ? "Unarchive" : "Archive"}
+            </Button>
+          </div>
           {patchTracker.isError ? (
             <div className="w-full sm:max-w-sm">
               <ErrorBanner
@@ -396,6 +418,13 @@ function TrackerHeader({
           </pre>
         )}
       </details>
+
+      {notesOpen ? (
+        <TrackerNotesTagsModal
+          tracker={tracker}
+          onClose={() => setNotesOpen(false)}
+        />
+      ) : null}
     </header>
   );
 }
@@ -704,154 +733,218 @@ function formatRatio(value: number | null): string {
   });
 }
 
-const POSITION_COLUMNS: ResponsiveTableColumn<OpenPosition>[] = [
-  {
-    key: "symbol",
-    header: "Symbol",
-    primary: true,
-    render: (row) => (
-      <div className="space-y-1">
-        <div className="font-medium text-slate-900">{row.symbol}</div>
-        <div className="flex flex-wrap items-center gap-1">
-          <SideBadge side={row.side} />
-          <EntryStatusBadge status={row.status} />
+function buildPositionColumns(
+  onManage: (position: OpenPosition) => void,
+): ResponsiveTableColumn<OpenPosition>[] {
+  return [
+    {
+      key: "symbol",
+      header: "Symbol",
+      primary: true,
+      render: (row) => (
+        <div className="space-y-1">
+          <div className="font-medium text-slate-900">{row.symbol}</div>
+          <div className="flex flex-wrap items-center gap-1">
+            <SideBadge side={row.side} />
+            <EntryStatusBadge status={row.status} />
+          </div>
         </div>
-      </div>
-    ),
-  },
-  {
-    key: "quantity",
-    header: "Qty",
-    mobileLabel: "Qty",
-    align: "right",
-    render: (row) => {
-      const remaining = formatQuantity(row.remaining_quantity);
-      const total = formatQuantity(row.quantity);
-      const partial =
-        row.status === "PARTIALLY_CLOSED" ||
-        row.remaining_quantity !== row.quantity;
-      return (
-        <span className="tabular-nums">
-          {partial ? `${remaining} / ${total}` : remaining}
+      ),
+    },
+    {
+      key: "quantity",
+      header: "Qty",
+      mobileLabel: "Qty",
+      align: "right",
+      render: (row) => {
+        const remaining = formatQuantity(row.remaining_quantity);
+        const total = formatQuantity(row.quantity);
+        const partial =
+          row.status === "PARTIALLY_CLOSED" ||
+          row.remaining_quantity !== row.quantity;
+        return (
+          <span className="tabular-nums">
+            {partial ? `${remaining} / ${total}` : remaining}
+          </span>
+        );
+      },
+    },
+    {
+      key: "entry",
+      header: "Entry",
+      align: "right",
+      render: (row) => (
+        <div className="space-y-0.5">
+          <div className="tabular-nums">{formatCurrency(row.entry_price)}</div>
+          <div className="text-xs text-slate-500">
+            {formatNY(row.entry_time)}
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "mark",
+      header: "Mark",
+      align: "right",
+      render: (row) => <MarkCell position={row} />,
+    },
+    {
+      key: "sl",
+      header: "SL",
+      mobileLabel: "Stop loss",
+      align: "right",
+      render: (row) => (
+        <LevelCell
+          level={row.current_sl}
+          distance={row.distance_to_sl}
+          distancePct={row.distance_to_sl_pct}
+        />
+      ),
+    },
+    {
+      key: "tp",
+      header: "TP",
+      mobileLabel: "Take profit",
+      align: "right",
+      render: (row) => (
+        <LevelCell
+          level={row.current_tp}
+          distance={row.distance_to_tp}
+          distancePct={row.distance_to_tp_pct}
+        />
+      ),
+    },
+    {
+      key: "unrealized_pnl",
+      header: "Unrealized PnL",
+      align: "right",
+      render: (row) => (
+        <span
+          className={cn(
+            "tabular-nums",
+            returnToneClass(row.unrealized_pnl),
+          )}
+        >
+          {formatSignedCurrency(row.unrealized_pnl)}
         </span>
-      );
+      ),
     },
-  },
-  {
-    key: "entry",
-    header: "Entry",
-    align: "right",
-    render: (row) => (
-      <div className="space-y-0.5">
-        <div className="tabular-nums">{formatCurrency(row.entry_price)}</div>
-        <div className="text-xs text-slate-500">
-          {formatNY(row.entry_time)}
-        </div>
-      </div>
-    ),
-  },
-  {
-    key: "mark",
-    header: "Mark",
-    align: "right",
-    render: (row) => <MarkCell position={row} />,
-  },
-  {
-    key: "sl",
-    header: "SL",
-    mobileLabel: "Stop loss",
-    align: "right",
-    render: (row) => (
-      <LevelCell
-        level={row.current_sl}
-        distance={row.distance_to_sl}
-        distancePct={row.distance_to_sl_pct}
-      />
-    ),
-  },
-  {
-    key: "tp",
-    header: "TP",
-    mobileLabel: "Take profit",
-    align: "right",
-    render: (row) => (
-      <LevelCell
-        level={row.current_tp}
-        distance={row.distance_to_tp}
-        distancePct={row.distance_to_tp_pct}
-      />
-    ),
-  },
-  {
-    key: "unrealized_pnl",
-    header: "Unrealized PnL",
-    align: "right",
-    render: (row) => (
-      <span
-        className={cn(
-          "tabular-nums",
-          returnToneClass(row.unrealized_pnl),
-        )}
-      >
-        {formatSignedCurrency(row.unrealized_pnl)}
-      </span>
-    ),
-  },
-  {
-    key: "unrealized_r",
-    header: "Unrealized R",
-    align: "right",
-    render: (row) => (
-      <span className={cn("tabular-nums", toneForNumber(row.unrealized_r))}>
-        {formatR(row.unrealized_r)}
-      </span>
-    ),
-  },
-  {
-    key: "rr",
-    header: "R:R",
-    mobileLabel: "Planned / current R:R",
-    align: "right",
-    render: (row) => (
-      <div className="space-y-0.5 text-xs">
-        <div>
-          planned{" "}
-          <span className="font-medium tabular-nums">
-            {formatRatio(row.planned_rr)}
-          </span>
-        </div>
-        <div>
-          current{" "}
-          <span className="font-medium tabular-nums">
-            {formatRatio(row.current_rr)}
-          </span>
-        </div>
-      </div>
-    ),
-  },
-  {
-    key: "warnings",
-    header: "Warnings",
-    render: (row) => {
-      const warnings = row.warnings ?? [];
-      if (warnings.length === 0) {
-        return <span className="text-slate-500">{EMPTY_VALUE}</span>;
-      }
-      return (
-        <ul className="space-y-1">
-          {warnings.map((code, index) => (
-            <li
-              key={`${code}-${index}`}
-              className="rounded bg-amber-50 px-1.5 py-0.5 text-left text-xs text-amber-800"
-            >
-              {warningMessage(code)}
-            </li>
-          ))}
-        </ul>
-      );
+    {
+      key: "unrealized_r",
+      header: "Unrealized R",
+      align: "right",
+      render: (row) => (
+        <span className={cn("tabular-nums", toneForNumber(row.unrealized_r))}>
+          {formatR(row.unrealized_r)}
+        </span>
+      ),
     },
-  },
-];
+    {
+      key: "rr",
+      header: "R:R",
+      mobileLabel: "Planned / current R:R",
+      align: "right",
+      render: (row) => (
+        <div className="space-y-0.5 text-xs">
+          <div>
+            planned{" "}
+            <span className="font-medium tabular-nums">
+              {formatRatio(row.planned_rr)}
+            </span>
+          </div>
+          <div>
+            current{" "}
+            <span className="font-medium tabular-nums">
+              {formatRatio(row.current_rr)}
+            </span>
+          </div>
+        </div>
+      ),
+    },
+    {
+      key: "warnings",
+      header: "Warnings",
+      render: (row) => {
+        const warnings = row.warnings ?? [];
+        if (warnings.length === 0) {
+          return <span className="text-slate-500">{EMPTY_VALUE}</span>;
+        }
+        return (
+          <ul className="space-y-1">
+            {warnings.map((code, index) => (
+              <li
+                key={`${code}-${index}`}
+                className="rounded bg-amber-50 px-1.5 py-0.5 text-left text-xs text-amber-800"
+              >
+                {warningMessage(code)}
+              </li>
+            ))}
+          </ul>
+        );
+      },
+    },
+    {
+      key: "actions",
+      header: "Actions",
+      mobileLabel: "Actions",
+      align: "right",
+      render: (row) => (
+        <Button
+          size="sm"
+          variant="secondary"
+          aria-label={`Manage position ${row.symbol} ${row.entry_id}`}
+          onClick={() => onManage(row)}
+        >
+          Manage
+        </Button>
+      ),
+    },
+  ];
+}
+
+function PositionManageModal({
+  position,
+  onAddExit,
+  onEditLevels,
+  onEditEntry,
+  onDeleteEntry,
+  onClose,
+}: {
+  position: OpenPosition;
+  onAddExit: () => void;
+  onEditLevels: () => void;
+  onEditEntry: () => void;
+  onDeleteEntry: () => void;
+  onClose: () => void;
+}): ReactElement {
+  return (
+    <Modal
+      isOpen
+      onClose={onClose}
+      title={`Manage ${position.symbol} position`}
+      description={`${position.side === "LONG" ? "Long" : "Short"} · ${formatQuantity(position.remaining_quantity)} of ${formatQuantity(position.quantity)} remaining · entry ${position.entry_id}`}
+    >
+      <div className="flex flex-col gap-2">
+        <Button variant="secondary" className="w-full" onClick={onAddExit}>
+          Add exit
+        </Button>
+        <Button variant="secondary" className="w-full" onClick={onEditLevels}>
+          Update SL/TP
+        </Button>
+        <Button variant="secondary" className="w-full" onClick={onEditEntry}>
+          Edit entry
+        </Button>
+        <Button variant="danger" className="w-full" onClick={onDeleteEntry}>
+          Delete entry
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+interface ExitTarget {
+  entryId?: string;
+}
 
 function PositionsSection({
   trackerId,
@@ -859,6 +952,18 @@ function PositionsSection({
   trackerId: string;
 }): ReactElement {
   const positionsQuery = usePositions(trackerId);
+  const [createEntryOpen, setCreateEntryOpen] = useState(false);
+  const [exitTarget, setExitTarget] = useState<ExitTarget | null>(null);
+  const [manageTarget, setManageTarget] = useState<OpenPosition | null>(null);
+  const [levelsTarget, setLevelsTarget] = useState<EntryActionTarget | null>(
+    null,
+  );
+  const [editTarget, setEditTarget] = useState<EntryActionTarget | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<EntryActionTarget | null>(
+    null,
+  );
+
+  const positions = positionsQuery.data?.positions ?? [];
 
   let body: ReactNode;
   if (positionsQuery.isLoading && !positionsQuery.data) {
@@ -871,7 +976,6 @@ function PositionsSection({
       />
     );
   } else {
-    const positions = positionsQuery.data?.positions ?? [];
     body = (
       <>
         {positionsQuery.isError ? (
@@ -881,7 +985,7 @@ function PositionsSection({
           />
         ) : null}
         <ResponsiveTable
-          columns={POSITION_COLUMNS}
+          columns={buildPositionColumns(setManageTarget)}
           rows={positions}
           rowKey={(row) => row.entry_id}
           caption="Open positions"
@@ -893,15 +997,91 @@ function PositionsSection({
 
   return (
     <section aria-label="Open positions" className="space-y-3">
-      <div>
-        <h2 className="text-lg font-semibold tracking-tight text-slate-900">
-          Open positions
-        </h2>
-        <p className="text-sm text-slate-600">
-          Marked open lots with distances to current stop loss and take profit.
-        </p>
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div>
+          <h2 className="text-lg font-semibold tracking-tight text-slate-900">
+            Open positions
+          </h2>
+          <p className="text-sm text-slate-600">
+            Marked open lots with distances to current stop loss and take
+            profit.
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" onClick={() => setCreateEntryOpen(true)}>
+            Add entry
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={positionsQuery.data === undefined}
+            onClick={() => setExitTarget({})}
+          >
+            Add exit
+          </Button>
+        </div>
       </div>
       {body}
+
+      {manageTarget ? (
+        <PositionManageModal
+          position={manageTarget}
+          onClose={() => setManageTarget(null)}
+          onAddExit={() => {
+            setExitTarget({ entryId: manageTarget.entry_id });
+            setManageTarget(null);
+          }}
+          onEditLevels={() => {
+            setLevelsTarget(entryTargetFromPosition(manageTarget));
+            setManageTarget(null);
+          }}
+          onEditEntry={() => {
+            setEditTarget(entryTargetFromPosition(manageTarget));
+            setManageTarget(null);
+          }}
+          onDeleteEntry={() => {
+            setDeleteTarget(entryTargetFromPosition(manageTarget));
+            setManageTarget(null);
+          }}
+        />
+      ) : null}
+
+      {createEntryOpen ? (
+        <EntryCreateModal
+          trackerId={trackerId}
+          onClose={() => setCreateEntryOpen(false)}
+        />
+      ) : null}
+
+      {exitTarget ? (
+        <ExitCreateModal
+          trackerId={trackerId}
+          lots={positions}
+          preselectedEntryId={exitTarget.entryId}
+          onClose={() => setExitTarget(null)}
+        />
+      ) : null}
+
+      {levelsTarget ? (
+        <EntryLevelsModal
+          entry={levelsTarget}
+          onClose={() => setLevelsTarget(null)}
+        />
+      ) : null}
+
+      {editTarget ? (
+        <EntryEditModal
+          entry={editTarget}
+          onClose={() => setEditTarget(null)}
+        />
+      ) : null}
+
+      {deleteTarget ? (
+        <DeleteEntryModal
+          entry={deleteTarget}
+          onClose={() => setDeleteTarget(null)}
+        />
+      ) : null}
     </section>
   );
 }
