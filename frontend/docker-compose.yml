@@ -1,0 +1,64 @@
+# Frontend for the trade_tracker UI.
+#
+# The browser talks to a single origin (host port ${FRONTEND_PORT:-80}); the
+# bundled nginx reverse-proxies /api/* to the backend address given by
+# $BACKEND_UPSTREAM (default: the docker-network hostname `trade_tracker` on
+# port 8000). The /api prefix is preserved, so /api/v1/... reaches the
+# backend's /api/v1/... routes unchanged. BACKEND_UPSTREAM must be
+# scheme://host[:port] with no path component (http:// or https://); the
+# container CMD validates it and exits non-zero otherwise.
+#
+# Run from frontend/:
+#
+#   # Option A — full stack in docker (backend container `trade_tracker` on
+#   # the trade-tracker-net network):
+#   docker compose up -d --build
+#
+#   # Option B — backend running directly on the host. Point the proxy
+#   # at host.docker.internal so the in-container nginx can reach the
+#   # host-side Go server (TRADE_TRACKER_PORT, default 8000):
+#   BACKEND_UPSTREAM=http://host.docker.internal:8000/ \
+#     docker compose up -d --build
+#
+# Port / bind configuration (interpolated from the shell or frontend/.env):
+#   FRONTEND_BIND  Host IP to bind, default 127.0.0.1 (loopback-only). The
+#                  app is unauthenticated, so it must not be exposed on all
+#                  interfaces (tech design §11). For direct Tailscale access
+#                  set this to the host's Tailscale IP (find it with
+#                  `tailscale ip -4`, e.g. 100.x.y.z); alternatively keep
+#                  127.0.0.1 and expose it with `tailscale serve`.
+#   FRONTEND_PORT  Published host port, default 80.
+# Example (direct Tailscale access):
+#   FRONTEND_BIND=$(tailscale ip -4 | head -n1) FRONTEND_PORT=8080 \
+#     docker compose up -d
+#
+# `host.docker.internal` works out of the box on Docker Desktop and on
+# Linux hosts started with `--add-host=host.docker.internal:host-gateway`.
+
+services:
+  trade_tracker_frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # Relative path: requests go to /api/v1/..., the proxy in
+        # nginx.conf forwards them to the backend with /api preserved.
+        VITE_API_URL: ${VITE_API_URL:-/api}
+    image: trade_tracker_frontend:latest
+    container_name: trade_tracker_frontend
+    restart: unless-stopped
+    ports:
+      - "${FRONTEND_BIND:-127.0.0.1}:${FRONTEND_PORT:-80}:80"
+    environment:
+      # Backend address inside the container. Defaults to the docker-
+      # network hostname; override to host.docker.internal when the
+      # backend runs on the host directly. Format must be scheme://host[:port]
+      # with no path (trailing slash(es) are stripped by the container CMD);
+      # a path component such as http://host:8000/api/ is rejected at start.
+      BACKEND_UPSTREAM: ${BACKEND_UPSTREAM:-http://trade_tracker:8000/}
+    networks:
+      - trade-tracker-net
+
+networks:
+  trade-tracker-net:
+    external: true
